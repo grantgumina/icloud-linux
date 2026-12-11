@@ -22,6 +22,8 @@ import unittest
 from unittest import mock
 from unittest.mock import Mock
 
+import requests
+
 import driver
 import icloud_status
 from driver import ICloudFS, ICloudSyncEngine, LocalMirror, SyncState
@@ -112,7 +114,8 @@ class EngineCase(unittest.TestCase):
         def open_node(stream=True):
             if on_open is not None:
                 on_open()
-            response = Mock()
+            response = requests.Response()
+            response.status_code = 200
             response.raw = io.BytesIO(b"data")
             return response
 

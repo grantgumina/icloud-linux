@@ -846,7 +846,8 @@ class RevalidateOnOpenTests(unittest.TestCase):
         }
 
     def _serve_download(self, content):
-        response = Mock()
+        response = requests.Response()
+        response.status_code = 200
         response.raw = io.BytesIO(content)
         node = Mock()
         node.open.return_value = response

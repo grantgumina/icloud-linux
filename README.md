@@ -178,35 +178,36 @@ An optional icon in the top bar shows what iCloud Drive is doing: up to date, sy
 Syncing 107 items
 Signed in · last checked 14 min ago
 ──
-↑ Uploading budget.xlsx — Documents/Finance · 12 s
-↓ Downloading IMG_0042.jpg — Photos/2025 · 3 s
-↓ slides.key — Work · an app is waiting for this file
 105 downloads waiting · 12 done · 1 change waiting to upload
 Checking iCloud for changes (you asked): 340 of ~2,030 folders
-──
 Problems (1) ▸
     Couldn't download big.mov — Videos · iCloud didn't respond · 4 tries since 10:05
-Recent Activity ▸
-    ↑ Uploaded report.pdf — Documents · 2 min ago
-    From iCloud: 3 added, 1 changed, 1 removed (budget.xlsx, …) · 31 min ago
+──
+Activity
+In Progress · ↑ Uploading budget.xlsx — Documents/Finance · 12 s
+In Progress · ↓ Downloading IMG_0042.jpg — Photos/2025 · 3 s
+↓ slides.key — Work · an app is waiting for this file
+↑ Uploaded report.pdf — Documents · 2 min ago
+↓ Downloaded 12 files — latest IMG_0042.jpg · 9 min ago
+All Activity ▸
 ──
 Open iCloud Drive Folder
 Checking for Changes…
 View Log…
 Restart iCloud Drive
 ──
-Quit Status Icon
+Quit iCloud Sync
 ```
 
 When something needs doing, the fix comes right under the headline: for example **Reconnect** and **Sign In Again…** after the iCloud session expired.
 
 What the rows in the middle mean (none of them can be clicked, so the menu never starts a download):
 
-- **Files being synced:** up to three, then "N more". A download that waits says why: an app opened the file, or it waits behind another download (downloads run one at a time).
 - **The queue line:** downloads waiting, background downloads done, and local changes waiting to upload.
-- **The check line:** shows while a check you asked for runs, with an estimate from the last check's folder count. Scheduled checks show on the second line instead.
+- **The check line:** shows while a check you asked for runs, with an estimate from the last check's folder count. Scheduled checks show in the first two lines instead.
 - **Problems:** up to eight items that failed recently, with the reason and how often it was tried. For uploads, your copy on this computer is safe. While a sign-in, network, iCloud or disk problem explains every failure, the menu says that instead of listing files.
-- **Recent Activity:** the last ten uploads, downloads, deletes, moves and changes found on iCloud. When iCloud Drive is stopped, it shows the last known activity and how many changes will upload when it starts.
+- **Activity:** five rows, with files being synced first. Up to three are listed, marked "In Progress" once they are moving; a download that waits says why: an app opened the file, or it waits behind another download (downloads run one at a time). The other rows are the latest uploads, downloads, deletes, moves and changes found on iCloud. When iCloud Drive is stopped, it shows the last known activity and how many changes will upload when it starts.
+- **All Activity:** shown when there is more: up to ten files being synced and the last 30 that finished.
 
 The actions:
 
@@ -214,7 +215,7 @@ The actions:
 - **Check iCloud for Changes Now** does what `./icloudctl refresh` does: uploads pending changes, then checks iCloud.
 - **Restart** / **Start iCloud Drive** restarts or starts `icloud.service`. **Reconnect** is a restart, which usually renews an expired session without 2FA.
 - **Sign In Again…** and **View Log…** open a terminal running `./icloudctl reauth` or `./icloudctl logs`.
-- **Quit Status Icon** hides the icon until your next login.
+- **Quit iCloud Sync** stops `icloud.service` and then the icon. The iCloud Drive folder isn't available until it runs again; changes that haven't uploaded are kept and upload then. Both come back after a reboot, or run `./icloudctl start` and `./icloudctl tray enable`. Logging out and in brings back the icon, but may leave iCloud Drive stopped (if lingering is on for your user); choose **Start iCloud Drive** in its menu. To hide only the icon, run `./icloudctl tray disable`.
 
 Notifications: the icon also tells you, once, when something needs you and iCloud Drive can't fix it by itself. Its buttons do what the same menu items do.
 
@@ -280,7 +281,7 @@ If something is missing, `./icloudctl tray enable` and `./icloudctl tray status`
 Troubleshooting:
 
 - **No icon.** Run `./icloudctl tray status`. "Panel support: NOT FOUND" means nothing in your session can show tray icons; on GNOME it prints how to install or turn on the AppIndicator extension. After installing the extension, log out and back in. The icon shows up by itself once a panel appears; no restart needed.
-- **The icon disappeared after Quit.** It comes back at your next login, or run `./icloudctl tray enable` to show it now.
+- **The icon and the folder disappeared after Quit.** Quit iCloud Sync stops both. They come back after a reboot, or run `./icloudctl start` and `./icloudctl tray enable` now.
 - **A left click takes a moment** on Fedora and Arch: newer libayatana versions wait to see whether it was a double click.
 - **It says "Status icon hit an error".** See `./icloudctl tray logs`; the icon keeps running and recovers on its own when it can.
 - **No notifications.** `./icloudctl tray status` says whether they are off and whether a notification server is running (bare window managers need one, such as mako or dunst). Without buttons in your notification server, the notification names the menu item to choose instead.

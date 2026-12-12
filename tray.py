@@ -9,7 +9,8 @@ Every 2 seconds it re-reads status.json if it changed (see icloud_status.py),
 asks the systemd user manager over D-Bus about icloud.service, and shows what
 tray_model.build_view() makes of it. Its actions go through systemd too:
 Check iCloud for Changes Now sends SIGUSR1 to the driver, Restart and Start
-restart or start icloud.service, and Sign In Again... and View Log... open a
+restart or start icloud.service, Quit iCloud Sync stops it and then the icon,
+and Sign In Again... and View Log... open a
 terminal in a scope of their own. It never reads config.yaml or the log, and
 never touches the mounted folder itself.
 
@@ -246,6 +247,10 @@ class Actions:
     def start(self):
         self.systemd.unit_job("StartUnit")
 
+    def stop(self, done):
+        """Stop syncing; done(True) once systemd has accepted that, else done(False)."""
+        self.systemd.unit_job("StopUnit", done)
+
     def sign_in(self, accept_terms=False, activation_token=None):
         self._terminal("reauth", ["--accept-terms"] if accept_terms else [], activation_token)
 
@@ -294,6 +299,10 @@ class DemoActions:
     def start(self):
         self._log("start icloud.service")
 
+    def stop(self, done):
+        self._log("stop icloud.service")
+        done(True)
+
     def sign_in(self, accept_terms=False, activation_token=None):
         self._log("open a terminal running ./icloudctl reauth%s%s" % (
             " --accept-terms" if accept_terms else "", _with_token(activation_token)))
@@ -341,6 +350,7 @@ class TrayController:
         self.view = None
         self.reconnect_at = None
         self.check_requested_mono = None
+        self.stop_failed = False
         self.state = None
         self.notifier = notifier
         self.network = network
@@ -419,7 +429,8 @@ class TrayController:
             self.check_requested_mono is not None
             and 0 <= now_mono - self.check_requested_mono <= CHECK_REQUEST_SECONDS
         )
-        return {"now_mono": now_mono, "reconnect_at": self.reconnect_at, "check_requested": requested}
+        return {"now_mono": now_mono, "reconnect_at": self.reconnect_at, "check_requested": requested,
+                "stop_failed": self.stop_failed}
 
     def _build(self, error=False):
         now, now_mono = self.clock(), self.monotonic()
@@ -479,6 +490,25 @@ class TrayController:
         # The problem is over (or the menu offers something else now).
         logger.info("Ignored the notification's %s: not available right now", action)
 
+    def _quit(self):
+        """Stop iCloud Drive, then this icon. If the stop fails, the icon stays and says so."""
+        unit = icloud_status.coerce_unit(self.unit)
+        if unit is not None and (unit["LoadState"] == "not-found" or unit["ActiveState"] in ("inactive", "failed")):
+            logger.info("Quit chosen; iCloud Drive isn't running")
+            self.ui.quit()
+            return
+        logger.info("Quit chosen; stopping iCloud Drive")
+
+        def done(stopped):
+            if stopped:
+                self.ui.quit()
+                return
+            logger.error("Couldn't stop iCloud Drive, so the status icon stays. Try './icloudctl stop'.")
+            self.stop_failed = True
+            self._guard("action", self._refresh)
+        self.stop_failed = False
+        self.actions.stop(done)
+
     def _activate(self, slot_key, activation_token=None):
         row = (self.view or {}).get("rows", {}).get(slot_key)
         # Only what the menu shows right now can run, so a stale click can't
@@ -491,8 +521,7 @@ class TrayController:
             self.policy.note_action(self.monotonic())
         token = {"activation_token": activation_token} if activation_token else {}
         if action == "quit":
-            logger.info("Quit chosen; the status icon comes back at the next login")
-            self.ui.quit()
+            self._quit()
             return
         if action == "demo_next":
             self._next_demo()
@@ -617,17 +646,22 @@ class SystemdClient:
         self._call(SYSTEMD_PATH, SYSTEMD_MANAGER, "KillUnit",
                    self.ns.GLib.Variant("(ssi)", (self.unit_name, "main", int(signum))), None, self._logged("KillUnit"))
 
-    def unit_job(self, method):
+    def unit_job(self, method, done=None):
         self._call(SYSTEMD_PATH, SYSTEMD_MANAGER, method,
-                   self.ns.GLib.Variant("(ss)", (self.unit_name, "replace")), "(o)", self._logged(method))
+                   self.ns.GLib.Variant("(ss)", (self.unit_name, "replace")), "(o)", self._logged(method, done))
 
-    def _logged(self, method):
+    def _logged(self, method, done=None):
+        """Log the reply to *method*, then call done(whether it succeeded)."""
         def callback(bus, result, *_):
+            accepted = False
             try:
-                if self._finish(result) is not None:
+                accepted = self._finish(result) is not None
+                if accepted:
                     logger.info("%s %s", method, self.unit_name)
             except Exception:
                 self.errors.error("dbus-callback", "Error handling the reply to %s" % method)
+            if done is not None:
+                done(accepted)
         return callback
 
 

@@ -26,6 +26,7 @@ LABEL_LIMIT = 120
 # underscore while KDE treats it as a mnemonic, so underscores become U+02CD.
 UNDERSCORE_STAND_IN = "\u02cd"
 RECONNECT_ESCALATION_SECONDS = 10 * 60
+STOP_FAILED = "Couldn't stop iCloud Drive \u2014 try ./icloudctl stop"
 ERROR_HEADLINE = "Status icon hit an error \u2014 see ./icloudctl tray logs"
 
 # (slot key, kind): kind is info, action, submenu or separator. The menu
@@ -38,15 +39,20 @@ SLOTS = (
     ("primary1", "action"),
     ("primary2", "action"),
     ("sep_status", "separator"),
-    ("transfer1", "info"),
-    ("transfer2", "info"),
-    ("transfer3", "info"),
-    ("transfer_more", "info"),
     ("queue", "info"),
     ("check", "info"),
     ("open_failures", "info"),
-    ("sep_files", "separator"),
     ("problems", "submenu"),
+    ("sep_files", "separator"),
+    ("activity_title", "info"),
+    ("transfer1", "info"),
+    ("transfer2", "info"),
+    ("transfer3", "info"),
+    ("recent1", "info"),
+    ("recent2", "info"),
+    ("recent3", "info"),
+    ("recent4", "info"),
+    ("recent5", "info"),
     ("activity", "submenu"),
     ("sep_actions", "separator"),
     ("open_folder", "action"),
@@ -60,11 +66,16 @@ SLOTS = (
     ("demo_next", "action"),
 )
 SLOT_KINDS = collections.OrderedDict(SLOTS)
+# The menu itself shows this many rows under Activity, at most TRANSFER_ROWS of
+# them files in progress; All Activity has the rest.
+ACTIVITY_ROWS = 5
 TRANSFER_ROWS = 3
 PROBLEM_ROWS = 8
-ACTIVITY_ROWS = 10
-# Problems has one more row for "N more".
-SUBMENU_ROWS = {"problems": PROBLEM_ROWS + 1, "activity": ACTIVITY_ROWS}
+# Both have one more row for "N more".
+SUBMENU_ROWS = {
+    "problems": PROBLEM_ROWS + 1,
+    "activity": icloud_status.MAX_TRANSFERS + 1 + icloud_status.MAX_ACTIVITY,
+}
 # Shown after a submenu's label by visible_labels(); the panel draws its own arrow.
 SUBMENU_MARK = " \u25b8"
 
@@ -82,7 +93,7 @@ ACTION_LABELS = {
     "start": "Start iCloud Drive",
     "sign_in": "Sign In Again\u2026",
     "accept_terms": "Review and Accept Terms\u2026",
-    "quit": "Quit Status Icon",
+    "quit": "Quit iCloud Sync",
     "demo_next": "Next Demo State",
 }
 # Stock icon names in both Yaru and Adwaita; anything else shows the idle icon.
@@ -91,7 +102,9 @@ ICONS = (
     icloud_status.IDLE_ICON, icloud_status.PAUSE_ICON, icloud_status.OFFLINE_ICON,
 )
 CHECKING_LABEL = "Checking for Changes\u2026"
-ACTIVITY_LABEL = "Recent Activity"
+ACTIVITY_LABEL = "Activity"
+ALL_ACTIVITY_LABEL = "All Activity"
+IN_PROGRESS = "In Progress \u00b7 "
 # A waiting transfer says what it waits behind after this long.
 WAITING_EXPLAIN_SECONDS = 60
 # Activity older than this shows a clock time instead of "N h ago".
@@ -108,8 +121,7 @@ _AUTH_LINE_STATES = ("problems", "syncing", "up_to_date")
 # Conditions that explain every per-file failure: while one holds, transfer and
 # problem rows are hidden (the driver hides the problems too).
 _GLOBAL_CONDITION_STATES = ("needs_restart", "sign_in", "disk_full", "offline", "icloud_errors")
-# Trusted states that show the transfer, queue, check, Problems and Recent
-# Activity rows. The stopped state shows the last known activity and changes.
+# Trusted states that show the queue, check, Problems and Activity rows. The stopped state shows the last known activity and changes.
 _FILE_ROW_STATES = _GLOBAL_CONDITION_STATES + ("download_stuck", "problems", "syncing", "up_to_date")
 
 
@@ -201,6 +213,7 @@ def _context(context):
         "check_requested": False,
         "demo": None,
         "error": None,
+        "stop_failed": False,
     }
     if isinstance(context, dict):
         for key in defaults:
@@ -258,10 +271,10 @@ def _second_line(state, snapshot, now):
     detail = state["detail"]
     if sid in _AUTH_LINE_STATES and state["trusted"] and snapshot is not None:
         crawl = snapshot["crawl"]
-        if crawl["running"] and crawl["reason"] == "manual":
+        if crawl["running"] and crawl["reason"] == "manual" and state["headline"] != icloud_status.CHECKING_HEADLINE:
             # The check line further down shows the progress of your check.
             snapshot = dict(snapshot, crawl=dict(crawl, running=False))
-        return icloud_status.auth_line(snapshot, now), None
+        return icloud_status.auth_line(snapshot, now, state["headline"]), None
     if sid == "sign_in" and state["reason"] == "session_expired" and snapshot is not None:
         since = format_since(snapshot["auth"]["since"], now)
         if since and detail:
@@ -341,6 +354,8 @@ def _build_view(state, snapshot, unit, now, context):
     _show(rows, "detail1", extra)
     if context["error"]:
         _show(rows, "detail2", ERROR_HEADLINE)
+    elif context["stop_failed"]:
+        _show(rows, "detail2", STOP_FAILED)
 
     active_state = unit["ActiveState"] if unit is not None else None
     service_running = unit is None or active_state in _RUNNING_ACTIVE_STATES
@@ -430,7 +445,7 @@ def visible_labels(view):
     return labels
 
 
-# -- Files being synced, Problems and Recent Activity ------------------------------------
+# -- Files being synced, Problems and Activity -------------------------------------------
 #
 # Every row here is information only: opening a file from the menu would start
 # a download (and a thumbnailer), so none can be clicked.
@@ -538,7 +553,7 @@ def _activity_ago(at, now):
 
 
 def activity_label(entry, now):
-    """Return a Recent Activity row: an arrow, what happened to which file, and when."""
+    """Return a finished Activity row: an arrow, what happened to which file, and when."""
     op, path = entry["op"], entry["path"]
     label = icloud_status.file_label(path)
     count = entry["count"] or 0
@@ -578,28 +593,45 @@ def activity_label(entry, now):
     return text + (" \u00b7 " + ago if ago else "")
 
 
-def _activity_rows(snapshot, now):
-    return [activity_label(entry, now) for entry in snapshot["activity"]][:ACTIVITY_ROWS]
+def _show_activity(rows, snapshot, now, in_progress=True):
+    """Fill the Activity rows: files in progress first, then what finished, newest first.
+
+    All Activity appears when the menu itself doesn't show everything.
+    """
+    transfers = sorted(snapshot["transfers"], key=lambda entry: entry["state"] != "active") if in_progress else []
+    current = [
+        (IN_PROGRESS if entry["state"] == "active" else "") + transfer_label(entry, transfers, now)
+        for entry in transfers
+    ]
+    more = snapshot["transfers_total"] - len(transfers) if in_progress else 0
+    finished = [label for label in (activity_label(entry, now) for entry in snapshot["activity"]) if label]
+    if not current and not finished:
+        return
+    _show(rows, "activity_title", ACTIVITY_LABEL)
+    for index, label in enumerate(current[:TRANSFER_ROWS]):
+        _show(rows, "transfer%d" % (index + 1), label)
+    room = ACTIVITY_ROWS - min(len(current), TRANSFER_ROWS)
+    for index, label in enumerate(finished[:room]):
+        _show(rows, "recent%d" % (index + 1), label)
+    if more > 0 or len(current) > TRANSFER_ROWS or len(finished) > room:
+        if more > 0:
+            current.append("%s more waiting" % icloud_status.format_count(more))
+        _show_submenu(rows, "activity", ALL_ACTIVITY_LABEL, current + finished)
 
 
 def _file_rows(rows, sid, snapshot, now, context):
-    """Fill the transfer, queue, check, Problems and Recent Activity slots."""
-    if sid not in _GLOBAL_CONDITION_STATES:
-        transfers = snapshot["transfers"]
-        for index, entry in enumerate(transfers[:TRANSFER_ROWS]):
-            _show(rows, "transfer%d" % (index + 1), transfer_label(entry, transfers, now))
-        more = snapshot["transfers_total"] - min(TRANSFER_ROWS, len(transfers))
-        if more > 0:
-            _show(rows, "transfer_more", "%s more" % icloud_status.format_count(more))
-        if snapshot["problems"]:
-            _show_submenu(rows, "problems", *_problem_rows(snapshot, now))
+    """Fill the queue, check, Problems and Activity slots."""
+    per_file = sid not in _GLOBAL_CONDITION_STATES
+    if per_file and snapshot["problems"]:
+        _show_submenu(rows, "problems", *_problem_rows(snapshot, now))
     _show(rows, "queue", _queue_text(snapshot))
-    _show(rows, "check", _check_line(snapshot, context))
+    if rows["headline"]["label"] != icloud_status.CHECKING_HEADLINE:
+        _show(rows, "check", _check_line(snapshot, context))
     failures = snapshot["suppressed_open_failures"]
     if failures:
         _show(rows, "open_failures", "Couldn't open %s that %s downloaded yet" % (
             icloud_status._plural(failures, "file"), "isn't" if failures == 1 else "aren't"))
-    _show_submenu(rows, "activity", ACTIVITY_LABEL, _activity_rows(snapshot, now))
+    _show_activity(rows, snapshot, now, in_progress=per_file)
 
 
 def _last_known_rows(rows, snapshot, now):
@@ -615,7 +647,7 @@ def _last_known_rows(rows, snapshot, now):
             text = "%s will upload when it starts" % changes
         as_of = format_since(snapshot["updated_at"], now)
         _show(rows, "queue", text + (" (as of %s)" % as_of if as_of else ""))
-    _show_submenu(rows, "activity", ACTIVITY_LABEL, _activity_rows(snapshot, now))
+    _show_activity(rows, snapshot, now, in_progress=False)
 
 
 # -- Notifications -----------------------------------------------------------------------

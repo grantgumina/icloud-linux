@@ -53,6 +53,7 @@ QUEUE_RESERVED = 5000
 # snapshot from the last one.
 STOP_LOCK_SECONDS = 1.5
 MAX_TRANSFERS = 10
+CHECKING_HEADLINE = "Checking iCloud for changes\u2026"
 MAX_ACTIVITY = 30
 MAX_PROBLEMS = 20
 PROBLEM_EXPIRY_SECONDS = 15 * 60
@@ -1932,10 +1933,18 @@ def _derive_state(snapshot, unit, now_mono, history, now, reauth, is_alive):
             "problems", 16, WARNING_ICON, "%s can't sync" % _plural(len(failing), "item"),
             count=len(failing), **base
         )
+    # A check that has found nothing to sync yet is neither syncing nor up to date.
+    checking = (snapshot["crawl"]["running"] or snapshot["crawl"]["manual_pending"]) and not (
+        snapshot["transfers_total"] or sync_count
+    )
     if syncing:
         headline = "Syncing %s" % _plural(sync_count, "item") if sync_count else "Syncing\u2026"
+        if checking:
+            headline = CHECKING_HEADLINE
         return _state("syncing", 17, SYNC_ICON, headline, count=sync_count, **base)
-    return _state("up_to_date", 18, IDLE_ICON, "iCloud Drive is up to date", **base)
+    return _state(
+        "up_to_date", 18, IDLE_ICON, CHECKING_HEADLINE if checking else "iCloud Drive is up to date", **base
+    )
 
 
 def _starting_detail(snapshot):
@@ -2015,8 +2024,8 @@ def format_ago(at, now):
     return time.strftime("on %b %d", local)
 
 
-def auth_line(snapshot, now):
-    """Return the line under the headline: sign-in state and the last check."""
+def auth_line(snapshot, now, headline=None):
+    """Return the line under *headline*: sign-in state and the last check."""
     crawl = snapshot["crawl"]
     last = crawl["last"]
     config = snapshot["config"]
@@ -2030,6 +2039,8 @@ def auth_line(snapshot, now):
             progress = "%s of ~%s folders" % (progress, format_count(total))
         else:
             progress = _plural(crawl["folders_scanned"] or 0, "folder")
+        if headline == CHECKING_HEADLINE:
+            return "Signed in \u00b7 checked %s" % progress
         return "Signed in \u00b7 checking iCloud for changes (%s)" % progress
     if last is not None and last["complete"] is False and last["folders_failed"]:
         line = "Last check incomplete: %s couldn't be listed" % _plural(last["folders_failed"], "folder")
@@ -2099,7 +2110,7 @@ def summary_lines(state, snapshot, now):
         if state.get("detail"):
             lines.append(state["detail"])
     else:
-        lines.append(auth_line(snapshot, now))
+        lines.append(auth_line(snapshot, now, state["headline"]))
     transfers = snapshot["transfers"]
     for entry in transfers[:3]:
         lines.append(transfer_line(entry, now))

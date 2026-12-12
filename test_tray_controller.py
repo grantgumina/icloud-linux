@@ -267,10 +267,28 @@ class ActionTests(ControllerTestCase):
             self.controller.activate(key)
         self.assertEqual(self.actions.calls, [])
 
-    def test_quit(self):
+    def test_quit_stops_icloud_drive_first(self):
         self.show("idle")
         self.controller.activate("quit")
+        (name, (done,), _), = self.actions.calls
+        self.assertEqual((name, self.ui.quits), ("stop", 0))
+        done(True)
         self.assertEqual(self.ui.quits, 1)
+
+    def test_quit_keeps_the_icon_if_the_stop_fails(self):
+        self.show("idle")
+        self.controller.activate("quit")
+        with self.assertLogs("icloud-tray", "ERROR"):
+            self.actions.calls[0][1][0](False)
+        self.assertEqual(self.ui.quits, 0)
+        self.assertEqual(self.ui.view["rows"]["detail2"]["label"], tray_model.STOP_FAILED)
+
+    def test_quit_when_icloud_drive_isnt_running(self):
+        for name in ("stopped", "failed", "not-set-up"):
+            self.ui.quits = 0
+            self.show(name)
+            self.controller.activate("quit")
+            self.assertEqual((self.ui.quits, self.actions.calls), (1, []), name)
 
     def test_a_failing_action_is_contained(self):
         self.show("idle")
@@ -518,7 +536,7 @@ class GtkUITests(unittest.TestCase):
         now, mono = 1796998620.0, 100000.0
         self.views = {
             name: tray_model.build_view(*tray_model.demo_inputs(name, now, mono)[:3], now)
-            for name in ("idle", "session-expired")
+            for name in ("idle", "session-expired", "syncing")
         }
 
     def test_indicator_properties_and_middle_click(self):
@@ -565,21 +583,21 @@ class GtkUITests(unittest.TestCase):
         self.assertEqual(len(self.ui.items["problems"].submenu.children), tray_model.SUBMENU_ROWS["problems"])
         for child in activity.submenu.children:
             self.assertEqual((child.sensitive, child.visible, child.handlers), (False, False, []))
-        idle = self.views["idle"]
-        self.ui.update(idle)
+        syncing = self.views["syncing"]
+        self.ui.update(syncing)
         self.assertTrue(activity.visible)
         self.assertEqual([child.label for child in activity.submenu.children if child.visible],
-                         idle["rows"]["activity"]["children"])
+                         syncing["rows"]["activity"]["children"])
         FakeWidget.log = []
-        self.ui.update(idle)
+        self.ui.update(syncing)
         self.assertEqual(FakeWidget.log, [])
-        fewer = copy.deepcopy(idle)
+        fewer = copy.deepcopy(syncing)
         fewer["rows"]["activity"]["children"] = fewer["rows"]["activity"]["children"][:2]
         self.ui.update(fewer)
-        hidden = activity.submenu.children[2:5]
+        hidden = activity.submenu.children[2:8]
         self.assertEqual(FakeWidget.log, [(id(child), "set_visible", False) for child in hidden])
         self.ui.update(self.views["session-expired"])
-        self.assertTrue(activity.visible)
+        self.assertFalse(activity.visible)
         self.assertFalse(self.ui.items["problems"].visible)
 
     def test_activation_names_the_slot(self):

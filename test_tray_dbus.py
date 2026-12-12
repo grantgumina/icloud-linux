@@ -7,7 +7,7 @@ caller's. The helper fakes the services tray.py talks to with Gio and prints
 what it saw as one JSON line.
 
 - SystemdTests: tray.SystemdClient reads icloud.service's properties from a
-  fake systemd manager and sends it KillUnit, RestartUnit and StartUnit; the
+  fake systemd manager and sends it KillUnit, RestartUnit, StartUnit and StopUnit; the
   folder opens through a fake FileManager1, or 'gio open' without one.
   Needs /usr/bin/python3 with PyGObject and dbus-run-session.
 - NotificationsTests: tray.Notifier talks to a fake notification server
@@ -181,8 +181,11 @@ class SystemdTests(HelperTestCase):
             ["KillUnit", ["icloud.service", "main", int(signal.SIGUSR1)]],
             ["RestartUnit", ["icloud.service", "replace"]],
             ["StartUnit", ["icloud.service", "replace"]],
+            ["StopUnit", ["icloud.service", "replace"]],
+            ["StopUnit", ["missing.service", "replace"]],
         ])
         self.assertEqual(result["missing_unit"], None)
+        self.assertEqual(result["stops"], [True, False])
         self.assertEqual(result["owners"], {"org.freedesktop.systemd1": True, "org.kde.StatusNotifierWatcher": False})
 
     def test_open_folder(self):
@@ -342,6 +345,8 @@ def _helper_systemd():
         <arg type="i" direction="in"/></method>
       <method name="RestartUnit"><arg type="s" direction="in"/><arg type="s" direction="in"/>
         <arg type="o" direction="out"/></method>
+      <method name="StopUnit"><arg type="s" direction="in"/><arg type="s" direction="in"/>
+        <arg type="o" direction="out"/></method>
       <method name="StartUnit"><arg type="s" direction="in"/><arg type="s" direction="in"/>
         <arg type="o" direction="out"/></method>
     </interface></node>"""
@@ -349,11 +354,12 @@ def _helper_systemd():
     def on_manager(connection, sender, path, iface, method, params, invocation):
         args = list(params.unpack())
         calls.append([method, args])
-        if method == "LoadUnit":
+        if method in ("LoadUnit", "StopUnit"):
             if args[0] != "icloud.service":
                 invocation.return_dbus_error("org.freedesktop.systemd1.NoSuchUnit", "no such unit")
                 return
-            invocation.return_value(GLib.Variant("(o)", (unit_path,)))
+            path = unit_path if method == "LoadUnit" else "/org/freedesktop/systemd1/job/2"
+            invocation.return_value(GLib.Variant("(o)", (path,)))
         elif method == "KillUnit":
             invocation.return_value(None)
         else:
@@ -370,7 +376,7 @@ def _helper_systemd():
 
     client_bus = _client_connection(Gio)
     loop = GLib.MainLoop()
-    result = {"refresh_answers": 0}
+    result = {"refresh_answers": 0, "stops": []}
     client = tray.SystemdClient(ns, client_bus)
 
     def step(name, function):
@@ -390,7 +396,9 @@ def _helper_systemd():
         client.kill_main(signal.SIGUSR1)
         client.unit_job("RestartUnit")
         client.unit_job("StartUnit")
+        client.unit_job("StopUnit", lambda accepted: result["stops"].append(accepted))
         missing = tray.SystemdClient(ns, client_bus, unit_name="missing.service")
+        missing.unit_job("StopUnit", lambda accepted: result["stops"].append(accepted))
         missing.refresh(missing_answer)
 
     def missing_answer(unit):

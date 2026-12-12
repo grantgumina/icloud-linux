@@ -634,8 +634,9 @@ class DeriveStateTableTests(unittest.TestCase):
             (snapshot(queue__downloads_queued=105), "Syncing 105 items"),
             (snapshot(queue__uploads_pending=3, queue__uploads_blocked=1), "Syncing 2 items"),
             (snapshot(queue__local_change_at=NOW - 1, queue__last_upload_scan_at=NOW - 5), "Syncing\u2026"),
-            (snapshot(crawl__manual_pending=True), "Syncing\u2026"),
-            (snapshot(crawl__running=True, crawl__reason="manual"), "Syncing\u2026"),
+            (snapshot(crawl__manual_pending=True), icloud_status.CHECKING_HEADLINE),
+            (snapshot(crawl__running=True, crawl__reason="manual"), icloud_status.CHECKING_HEADLINE),
+            (snapshot(crawl__running=True, queue__downloads_queued=2), "Syncing 2 items"),
         ]
         for snap, headline in cases:
             with self.subTest(headline=headline):

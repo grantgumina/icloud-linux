@@ -1,7 +1,8 @@
 """Batched crawl requests, and re-listing folders when they are opened."""
+import io
 import os
 import time
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import requests
 
@@ -91,6 +92,19 @@ class BatchedCrawlTests(FolderTestCase):
         snapshot = self.engine._crawl_remote_snapshot(result=result)
         self.assertEqual((len(snapshot), result["complete"]), (120, True))
 
+    def test_throttled_batch_is_repeated_after_a_pause(self):
+        drive = self.wide_drive(20)
+        self.engine.THROTTLED_RETRY_SECONDS = 0.05
+        refused = []
+
+        def fail(ids):
+            if len(ids) > 1 and not refused:
+                refused.append(time.monotonic())
+                raise driver.PyiCloudAPIResponseException("THROTTLED", 503)
+        drive.fail = fail
+        self.assertEqual(len(self.engine._crawl_remote_snapshot()), 40)
+        self.assertEqual(list(map(len, drive.requests)), [1, 20, 20])
+
     def test_folder_missing_from_a_batch_makes_the_crawl_incomplete(self):
         drive = self.wide_drive()
         del drive.folders["d3"]
@@ -128,6 +142,43 @@ class FolderRefreshTests(FolderTestCase):
         self.assertEqual(self.paths(), ["/dir", "/dir/changed.md", "/dir/new-name.md", "/dir/new.md"])
         self.assertEqual(self.state.get_entry("/dir/changed.md")["remote_etag"], "etag-2")
         self.assertFalse(self.mirror.exists("/dir/gone.md"))
+
+    def test_unchanged_items_are_not_written_again(self):
+        self.add_local_entry("/dir/sub", "folder", "s")
+        listing = [item("a", "a.md"), item("s", "sub", "FOLDER")]
+        del listing[1]["dateModified"]  # As iCloud does for folders.
+        self.list_dir(*listing)
+        self.engine._refresh_folders(["/dir"])
+        self.engine._schedule_download.reset_mock()
+        before = self.state.list_entries()
+        self.state.upsert_entry = Mock(wraps=self.state.upsert_entry)
+        later = patch.object(driver.time, "time", return_value=time.time() + 60)
+        later.start()
+        self.addCleanup(later.stop)
+        self.engine._refresh_folders(["/dir"])
+        self.state.upsert_entry.assert_not_called()
+        self.assertEqual(self.state.list_entries(), before)
+        self.engine._schedule_download.assert_called_once_with("/dir/a.md")
+        self.list_dir(item("a", "a.md", etag="etag-2"), listing[1])
+        self.engine._refresh_folders(["/dir"])
+        self.state.upsert_entry.assert_called_once()
+
+    def test_file_delivered_in_another_size_is_downloaded_once_per_version(self):
+        self.list_dir(item("a", "book.epub", size=100))
+        self.engine._refresh_folders(["/dir"])
+        response = requests.Response()
+        response.status_code = 200
+        response.raw = io.BytesIO(b"zipped")
+        with patch.object(driver.DriveNode, "open", return_value=response):
+            self.engine.ensure_local_file("/dir/book.epub")
+        self.engine._schedule_download.reset_mock()
+        for _ in range(2):
+            self.engine._refresh_folders(["/dir"])
+        self.engine._schedule_download.assert_not_called()
+        self.assertEqual(self.mirror.read("/dir/book.epub", 100, 0), b"zipped")
+        self.list_dir(item("a", "book.epub", size=100, etag="etag-2"))
+        self.engine._refresh_folders(["/dir"])
+        self.engine._schedule_download.assert_called_once_with("/dir/book.epub")
 
     def test_keeps_local_changes_and_missing_folders(self):
         self.add_local_entry("/dir/edited.md", "file", "e", dirty=True)

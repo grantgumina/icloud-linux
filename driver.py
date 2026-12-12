@@ -1027,6 +1027,8 @@ class ICloudSyncEngine:
     # requests at once, each for this many folders.
     CRAWL_PARALLEL_REQUESTS = 4
     FOLDERS_PER_REQUEST = 25
+    # Wait this long before repeating a request that iCloud throttled.
+    THROTTLED_RETRY_SECONDS = 3
     # With revalidate_on_open, a folder is re-listed when it is opened, and
     # then this often while it stays active (opened in the last half hour).
     ACTIVE_FOLDER_SECONDS = 1800
@@ -1117,6 +1119,9 @@ class ICloudSyncEngine:
         # {drivewsid: when} the newest applied listing of an item was requested,
         # so that an older listing applied later can't undo it.
         self.listed_at = {}
+        # {drivewsid: (etag, size iCloud reports)} for files whose complete
+        # download has another size, as packages do.
+        self.odd_sizes = {}
         self.retired_lock = threading.Lock()
         # Held while listings are applied, so a crawl and a folder refresh
         # never interleave.
@@ -1374,6 +1379,7 @@ class ICloudSyncEngine:
                     stats.st_size,
                     expected_size,
                 )
+                self.odd_sizes[entry["remote_drivewsid"]] = (entry["remote_etag"], expected_size)
             checksum = self.mirror.file_sha256(path)
             self.state.mark_hydrated(path, checksum, stats.st_size, int(stats.st_mtime))
             self._note_api_ok(request_started)
@@ -1456,9 +1462,7 @@ class ICloudSyncEngine:
                 self._retire_remote_id(fresh["remote_drivewsid"])
             changed = (
                 replaced
-                or fresh["remote_etag"] != meta["remote_etag"]
-                or fresh["size"] != meta["size"]
-                or fresh["mtime"] != meta["mtime"]
+                or self._remote_file_changed(fresh, meta)
             )
             if not changed:
                 self._log_sync("revalidate-fresh", level=logging.DEBUG, path=path)
@@ -1537,14 +1541,24 @@ class ICloudSyncEngine:
                 item["shareID"] = node.data["shareID"]
             payload.append(item)
         drive = self.api.drive
-        response = drive.session.post(
-            drive.service_root + "/retrieveItemDetailsInFolders",
-            params=drive.params,
-            json=payload,
-            allow_redirects=False,
-            timeout=self.CRAWL_FOLDER_TIMEOUT_SECONDS,
-        )
-        drive._raise_if_error(response)
+
+        def request():
+            response = drive.session.post(
+                drive.service_root + "/retrieveItemDetailsInFolders",
+                params=drive.params,
+                json=payload,
+                allow_redirects=False,
+                timeout=self.CRAWL_FOLDER_TIMEOUT_SECONDS,
+            )
+            drive._raise_if_error(response)
+            return response
+
+        try:
+            response = request()
+        except PyiCloudAPIResponseException as exc:
+            if _error_status_code(exc) not in (429, 503) or self.stop_event.wait(self.THROTTLED_RETRY_SECONDS):
+                raise
+            response = request()
         listed = {}
         for data in response.json():
             if isinstance(data, dict) and data.get("drivewsid") and isinstance(data.get("items"), list):
@@ -1951,6 +1965,31 @@ class ICloudSyncEngine:
         if meta["type"] == "file" and not hydrated:
             self._schedule_download(local_path)
 
+    def _remote_file_changed(self, entry, meta):
+        """Return True if *meta* describes another version of a file than *entry*."""
+        if entry["remote_etag"] != meta["remote_etag"] or entry["mtime"] != meta["mtime"]:
+            return True
+        if entry["size"] == meta["size"]:
+            return False
+        # Downloading the same version again would give the same size again.
+        return self.odd_sizes.get(meta["remote_drivewsid"]) != (meta["remote_etag"], meta["size"])
+
+    @staticmethod
+    def _already_recorded(entry, meta):
+        """Return True if writing *meta* to the clean *entry* would change nothing.
+
+        Each write is its own disk transaction, and a crawl brings every item
+        in the drive, nearly all of them unchanged.
+        """
+        if entry is None or entry["dirty"] or entry["tombstone"] or entry["synced_path"] != meta["path"]:
+            return False
+        # An unequal size was judged by _remote_file_changed() already.
+        ignored = {"listed_at", "size"}
+        if meta["type"] != "file":
+            # iCloud gives folders no modification time; meta has the current time.
+            ignored.add("mtime")
+        return all(entry.get(key) == value for key, value in meta.items() if key not in ignored)
+
     def _refresh_clean_entry(self, entry, meta):
         """Bring a clean entry up to date with *meta*; return True if it was renamed or changed."""
         oldpath = entry["path"]
@@ -1968,6 +2007,8 @@ class ICloudSyncEngine:
 
         if self._is_directory_type(meta["type"]):
             self.mirror.ensure_dir(newpath)
+            if self._already_recorded(entry, meta):
+                return renamed
             self.state.upsert_entry(
                 {
                     **meta,
@@ -1981,12 +2022,7 @@ class ICloudSyncEngine:
             )
             return renamed
 
-        should_replace = (
-            entry is None
-            or entry["remote_etag"] != meta["remote_etag"]
-            or entry["size"] != meta["size"]
-            or entry["mtime"] != meta["mtime"]
-        )
+        should_replace = entry is None or self._remote_file_changed(entry, meta)
         hydrated = bool(entry and entry["hydrated"] and not should_replace)
         if should_replace:
             self._log_sync(
@@ -1998,6 +2034,10 @@ class ICloudSyncEngine:
             )
             self.mirror.materialize_placeholder(newpath, meta["size"], meta["mtime"])
             hydrated = meta["size"] == 0
+        elif self._already_recorded(entry, meta):
+            if not hydrated:
+                self._schedule_download(newpath)
+            return renamed
         self.state.upsert_entry(
             {
                 **meta,

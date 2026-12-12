@@ -49,6 +49,8 @@ fuse.fuse_python_api = (0, 2)
 
 
 ROOT_DRIVEWSID = "FOLDER::com.apple.CloudDocs::root"
+# What iCloud gives as the parent of an item in Recently Deleted.
+TRASH_PARENT_ID = "TRASH_ROOT"
 DIRECTORY_NODE_TYPES = {"folder", "app_library"}
 IO_CHUNK_SIZE = 1024 * 1024
 
@@ -1534,6 +1536,22 @@ class ICloudSyncEngine:
         Returns {drivewsid: children} for the folders iCloud answered for; a
         folder it could not list is left out. Raises if the request failed.
         """
+        return self._folder_children(self._request_folders(nodes))
+
+    def _folder_children(self, answers):
+        return {
+            remote_id: [DriveNode(self.api.drive, item) for item in data["items"]]
+            for remote_id, data in answers.items()
+            if data.get("drivewsid") == remote_id and isinstance(data.get("items"), list)
+        }
+
+    @staticmethod
+    def _answer_says_gone(data):
+        """Return True if iCloud's answer for a folder says it was deleted."""
+        return data.get("parentId") == TRASH_PARENT_ID or data.get("status") == "ID_INVALID"
+
+    def _request_folders(self, nodes):
+        """Ask iCloud about several folders at once; return {drivewsid: its answer}."""
         payload = []
         for node in nodes:
             item = {"drivewsid": node.data["drivewsid"], "partialData": False}
@@ -1559,11 +1577,14 @@ class ICloudSyncEngine:
             if _error_status_code(exc) not in (429, 503) or self.stop_event.wait(self.THROTTLED_RETRY_SECONDS):
                 raise
             response = request()
-        listed = {}
-        for data in response.json():
-            if isinstance(data, dict) and data.get("drivewsid") and isinstance(data.get("items"), list):
-                listed[data["drivewsid"]] = [DriveNode(drive, item) for item in data["items"]]
-        return listed
+        data = response.json()
+        # Answers come in the order asked; one for an unknown id doesn't repeat it.
+        if not isinstance(data, list) or len(data) != len(nodes):
+            return {item["drivewsid"]: item for item in data if isinstance(item, dict) and item.get("drivewsid")}
+        return {
+            node.data["drivewsid"]: item for node, item in zip(nodes, data)
+            if isinstance(item, dict) and item.get("drivewsid") in (None, node.data["drivewsid"])
+        }
 
     def _list_ahead(self, batch_executor, queue):
         """List the next folders in *queue* in batches.
@@ -2466,25 +2487,81 @@ class ICloudSyncEngine:
         return self._node_from_entry(entry)
 
     def _refresh_folders(self, paths):
-        """List the folders at *paths* in one request and apply what changed in each."""
+        """List the folders at *paths* in one request and apply what changed in each.
+
+        Folders that are missing from their parent's listing may have been
+        moved or deleted, so a second request asks about those.
+        """
         nodes = {path: self._folder_to_refresh(path) for path in paths}
         nodes = {path: node for path, node in nodes.items() if node is not None}
         if not nodes:
             return
         listed_at, started = time.time(), time.monotonic()
-        listed = self._list_folders(list(nodes.values()))
+        answers = self._request_folders(list(nodes.values()))
         self._note_api_ok(started)
+        listed = self._folder_children(answers)
+        unlisted, parents = [], set()
         for path, node in nodes.items():
             remote_id = node.data["drivewsid"]
-            if remote_id in listed:
-                self._apply_folder_listing(path, remote_id, listed[remote_id], listed_at)
+            if path != "/" and self._answer_says_gone(answers.get(remote_id, {})):
+                if answers[remote_id].get("parentId") == TRASH_PARENT_ID:
+                    self._remove_gone_folder(path, remote_id, listed_at)
+                else:
+                    # An unknown id: believe it only if the parent doesn't list the folder either.
+                    parents.add(os.path.dirname(path) or "/")
+            elif remote_id in listed:
+                unlisted += self._apply_folder_listing(path, remote_id, listed[remote_id], listed_at)
+        for start in range(0, len(unlisted), self.FOLDERS_PER_REQUEST):
+            if self.stop_event.is_set():
+                return
+            nodes = {path: self._folder_to_refresh(path) for path in unlisted[start:start + self.FOLDERS_PER_REQUEST]}
+            nodes = {path: node for path, node in nodes.items() if node is not None}
+            if not nodes:
+                continue
+            listed_at = time.time()
+            answers = self._request_folders(list(nodes.values()))
+            for path, node in nodes.items():
+                remote_id = node.data["drivewsid"]
+                # One that was moved is left for the next full crawl.
+                if self._answer_says_gone(answers.get(remote_id, {})):
+                    self._remove_gone_folder(path, remote_id, listed_at)
+        if parents - set(paths):
+            self._refresh_folders(sorted(parents - set(paths)))
+
+    def _remove_gone_folder(self, path, remote_id, listed_at):
+        """Remove a folder that iCloud says was deleted, unless something in it still has to upload."""
+        with self.apply_lock:
+            current = self._folder_to_refresh(path)
+            if current is None or current.data["drivewsid"] != remote_id:
+                return
+            entry = self.state.get_entry(path)
+            inside = path.rstrip("/") + "/"
+            if (
+                self.state.has_unsynced_descendants(path)
+                or any(busy == path or busy.startswith(inside) for busy in list(self.syncing_paths))
+                or (entry["last_synced_at"] or 0) >= int(listed_at)
+            ):
+                # The next full crawl keeps such a folder and uploads it again.
+                return
+            self.logger.info(
+                "Removing clean path deleted remotely: %s",
+                path,
+                extra={"icloud_event": "remote-remove", "icloud_fields": {"path": path}},
+            )
+            # A crawl that listed the folder before must not bring it back.
+            self._retire_remote_id(remote_id, listed_at)
+            self.mirror.remove_tree(path)
+            self.state.remove_subtree(path)
+        self._log_sync("folder-refreshed", path=path, removed=1, samples=[os.path.basename(path)])
 
     def _apply_folder_listing(self, path, remote_id, children, listed_at):
+        """Apply one folder's listing; return the paths of folders that it no longer has."""
+        unlisted = []
         with self.apply_lock:
             # It may have been moved, renamed or deleted during the request.
             current = self._folder_to_refresh(path)
             if current is None or current.data["drivewsid"] != remote_id:
-                return
+                return unlisted
             snapshot = {}
             for child in children:
                 child_path = path.rstrip("/") + "/" + child.name
@@ -2494,14 +2571,16 @@ class ICloudSyncEngine:
                     snapshot[meta["remote_drivewsid"]] = meta
             applied = self._apply_listed(snapshot, int(listed_at))
             for entry in self.state.list_children(path):
-                # A folder that is gone may have moved, with everything in it.
-                # Only a full crawl can tell, so it is left for the next one.
-                if entry["type"] != "file" or entry["remote_drivewsid"] in snapshot:
+                if entry["remote_drivewsid"] in snapshot or is_desktop_trash_path(entry["path"]):
                     continue
-                self._remove_unlisted_file(entry["path"], listed_at, applied)
+                if entry["type"] == "file":
+                    self._remove_unlisted_file(entry["path"], listed_at, applied)
+                elif entry["remote_drivewsid"]:
+                    unlisted.append(entry["path"])
         changes = {kind: applied[kind] for kind in ("added", "changed", "removed", "conflicts")}
         if any(changes.values()):
-            self._log_sync("folder-refreshed", path=path, **changes)
+            self._log_sync("folder-refreshed", path=path, samples=applied["samples"], **changes)
+        return unlisted
 
     def _remove_unlisted_file(self, path, listed_at, applied):
         """Remove a clean file that its folder's listing no longer has."""

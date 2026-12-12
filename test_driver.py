@@ -1108,6 +1108,39 @@ class LocalDesktopTrashTests(unittest.TestCase):
 
         self.assertTrue(self.state.get_entry("/a.txt")["tombstone"])
 
+    def _delete_with_answers(self, *answers):
+        self._add_entry("/proj", "folder")
+        self.fs.rmdir("/proj")
+        etags = []
+
+        def move(remote_id, etag):
+            etags.append(etag)
+            return {"items": [answers[len(etags) - 1]]}
+
+        self.api.drive.move_items_to_trash = Mock(side_effect=move)
+        self.engine.sync_dirty_entries()
+        return etags, self.state.get_entry("/proj")
+
+    def test_delete_refused_for_an_old_etag_is_sent_again_with_the_current_one(self):
+        etags, entry = self._delete_with_answers(
+            {"status": "ETAG_CONFLICT", "etag": "newer", "parentId": "root"},
+            {"status": "OK", "etag": "newest", "parentId": "TRASH_ROOT"},
+        )
+        self.assertEqual(etags, ["etag", "newer"])
+        self.assertIsNone(entry)
+
+    def test_refused_delete_is_not_reported_as_done(self):
+        etags, entry = self._delete_with_answers({"status": "UNKNOWN"})
+        self.assertEqual(etags, ["etag"])
+        self.assertTrue(entry["tombstone"])
+
+    def test_delete_of_something_already_gone_is_done(self):
+        for answer in ({"status": "ID_INVALID"}, {"status": "ETAG_CONFLICT", "etag": "x", "parentId": "TRASH_ROOT"}):
+            with self.subTest(answer=answer):
+                etags, entry = self._delete_with_answers(answer)
+                self.assertEqual(len(etags), 1)
+                self.assertIsNone(entry)
+
     def test_trashing_remote_only_file_downloads_it_first(self):
         self._add_entry("/a.txt", content=b"remote", hydrated=False)
 

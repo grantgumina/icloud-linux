@@ -2033,6 +2033,10 @@ class ICloudSyncEngine:
         while parent and parent != "/":
             if parent in skipped_dirs:
                 return "parent-moved-or-deleted"
+            above = self.state.get_entry(parent)
+            if above and above["tombstone"]:
+                # Deleted here, and that delete has yet to be sent.
+                return "parent-deleted-here"
             parent = os.path.dirname(parent)
         path_entry = self.state.get_entry(meta["path"])
         if path_entry and not path_entry["dirty"] and path_entry["remote_drivewsid"] and synced_since(path_entry):
@@ -3165,7 +3169,13 @@ class ICloudSyncEngine:
     def _entry_conflicts(self, entry, meta):
         return (
             (entry.get("synced_path") and entry["synced_path"] != meta["path"])
-            or (entry.get("remote_etag") and entry["remote_etag"] != meta["remote_etag"])
+            or (
+                entry.get("remote_etag")
+                and entry["remote_etag"] != meta["remote_etag"]
+                # A folder's changes with every file added to it, which is no
+                # reason to bring back a folder that was deleted here.
+                and not (entry["tombstone"] and self._is_directory_type(entry["type"]))
+            )
         )
 
     def _conflict_path(self, path):

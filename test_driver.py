@@ -1347,6 +1347,19 @@ class LocalDesktopTrashTests(unittest.TestCase):
         self.assertEqual(applied["conflicts"], 0)
         self.assertEqual([e["path"] for e in self.state.list_entries()], ["/proj"])
 
+    def test_check_before_a_folders_delete_is_sent_does_not_cancel_it(self):
+        self._add_entry("/proj", "folder")
+        self._add_entry("/proj/a.txt")
+        folder, child = self.state.get_entry("/proj"), self.state.get_entry("/proj/a.txt")
+        self.fs.rename("/proj", self.TRASH + "/files/proj")
+        snapshot = {e["remote_drivewsid"]: {**e, "remote_etag": "newer"} for e in (folder, child)}
+
+        applied = self.engine._apply_listed(snapshot, int(time.time()) + 5)
+
+        self.assertEqual(applied["conflicts"], 0)
+        self.assertFalse(self.mirror.exists("/proj"))
+        self.assertEqual([(e["path"], bool(e["tombstone"])) for e in self.state.list_entries()], [("/proj", True)])
+
     def test_undone_item_is_not_removed_by_a_crawl_that_saw_it_deleted(self):
         self._add_entry("/proj", "folder")
         self._add_entry("/proj/a.txt")

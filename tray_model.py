@@ -41,6 +41,7 @@ SLOTS = (
     ("sep_status", "separator"),
     ("queue", "info"),
     ("check", "info"),
+    ("folder_check", "info"),
     ("open_failures", "info"),
     ("problems", "submenu"),
     ("sep_files", "separator"),
@@ -107,6 +108,8 @@ ALL_ACTIVITY_LABEL = "All Activity"
 IN_PROGRESS = "In Progress \u00b7 "
 # A waiting transfer says what it waits behind after this long.
 WAITING_EXPLAIN_SECONDS = 60
+# How long the result of checking an opened folder stays in the menu.
+FOLDER_CHECK_SECONDS = 5 * 60
 # Activity older than this shows a clock time instead of "N h ago".
 ACTIVITY_HOURS_AGO_SECONDS = 3 * 3600
 RECONNECT_FAILED = "Reconnecting didn't help \u2014 sign in again."
@@ -520,6 +523,19 @@ def _check_line(snapshot, context):
     return None
 
 
+def folder_check_label(check, now):
+    """Return the line for the folder opened last: being checked, or when it was."""
+    if check is None or (check["state"] != "checking" and not 0 <= now - check["at"] < FOLDER_CHECK_SECONDS):
+        return None
+    name = _name(check["path"]) if check["path"].strip("/") else TITLE
+    if check["count"] > 1:
+        name += " and %s" % icloud_status._plural(check["count"] - 1, "other opened folder")
+    if check["state"] == "checking":
+        return "Checking %s\u2026" % name
+    verb = "Checked" if check["state"] == "checked" else "Couldn't check"
+    return "%s %s \u00b7 %s" % (verb, name, format_ago(check["at"], now))
+
+
 def problem_label(row, now):
     """Return a Problems row: what failed, why, how often since when, and for uploads that your copy is safe."""
     line = icloud_status.problem_line(row, now)
@@ -627,6 +643,8 @@ def _file_rows(rows, sid, snapshot, now, context):
     _show(rows, "queue", _queue_text(snapshot))
     if rows["headline"]["label"] != icloud_status.CHECKING_HEADLINE:
         _show(rows, "check", _check_line(snapshot, context))
+    if per_file:
+        _show(rows, "folder_check", folder_check_label(snapshot["folder_check"], now))
     failures = snapshot["suppressed_open_failures"]
     if failures:
         _show(rows, "open_failures", "Couldn't open %s that %s downloaded yet" % (

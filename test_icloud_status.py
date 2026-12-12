@@ -975,6 +975,15 @@ class PublisherFoldingTests(PublisherCase):
         data = self.tick(5)
         self.assertEqual(len([row for row in data["activity"] if row["op"] == "remote_changes"]), 1)
 
+    def test_folder_refresh_is_shown_with_what_it_changed(self):
+        self.engine.folder_check = {"path": "/Foo", "count": 1, "state": "checked", "at": self.clock.now}
+        self.event("folder-refreshed", path="/Foo", removed=1, samples=["Foo"])
+        self.event("folder-refreshed", path="/Bar", added=0, samples=[])
+        data = self.tick()
+        rows = [row for row in data["activity"] if row["op"] == "remote_changes"]
+        self.assertEqual([(row["count"], row["detail"], row["sample"]) for row in rows], [(1, "1 removed", ["Foo"])])
+        self.assertEqual(icloud_status.coerce_snapshot(data)["folder_check"], self.engine.folder_check)
+
     def test_crawl_errors_are_redacted_like_problem_summaries(self):
         self.engine.crawl_last = {
             "generation": 3, "completed_at": self.clock.now, "complete": False, "applied": {},

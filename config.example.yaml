@@ -71,7 +71,8 @@ auto_sync: true
 #                   unsynced local edits are never touched.
 #                   Opening a folder also re-lists it in the background, and
 #                   again about once a minute while it is in use. The folder
-#                   opens at once, so changes show up the next time it is read.
+#                   opens at once, so changes (and its deletion on another
+#                   device) show up the next time it is read.
 revalidate_on_open: false
 # Skip re-checking the same file or folder if it was checked within this many seconds
 # (keeps file managers and thumbnailers from hammering iCloud).

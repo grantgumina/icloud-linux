@@ -205,6 +205,7 @@ What the rows in the middle mean (none of them can be clicked, so the menu never
 
 - **The queue line:** downloads waiting, background downloads done, and local changes waiting to upload.
 - **The check line:** shows while a check you asked for runs, with an estimate from the last check's folder count. Scheduled checks show in the first two lines instead.
+- **The folder line:** the folder you opened last is checked against iCloud in the background (with `revalidate_on_open: true`): "Checking Photos…", then "Checked Photos · just now".
 - **Problems:** up to eight items that failed recently, with the reason and how often it was tried. For uploads, your copy on this computer is safe. While a sign-in, network, iCloud or disk problem explains every failure, the menu says that instead of listing files.
 - **Activity:** five rows, with files being synced first. Up to three are listed, marked "In Progress" once they are moving; a download that waits says why: an app opened the file, or it waits behind another download (downloads run one at a time). The other rows are the latest uploads, downloads, deletes, moves and changes found on iCloud. When iCloud Drive is stopped, it shows the last known activity and how many changes will upload when it starts.
 - **All Activity:** shown when there is more: up to ten files being synced and the last 30 that finished.

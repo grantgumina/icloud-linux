@@ -53,6 +53,7 @@ QUEUE_RESERVED = 5000
 # snapshot from the last one.
 STOP_LOCK_SECONDS = 1.5
 MAX_TRANSFERS = 10
+FOLDER_CHECK_STATES = ("checking", "checked", "failed")
 CHECKING_HEADLINE = "Checking iCloud for changes\u2026"
 MAX_ACTIVITY = 30
 MAX_PROBLEMS = 20
@@ -158,7 +159,7 @@ _CLEARS = {
 }
 # Rare events that clear problems or add activity rows: they get the queue's
 # reserved space (StatusHandler).
-_PRIORITY_EVENTS = frozenset(_CLEARS) | frozenset(("revalidate-refreshed", "conflict"))
+_PRIORITY_EVENTS = frozenset(_CLEARS) | frozenset(("revalidate-refreshed", "conflict", "folder-refreshed"))
 # High-rate file operations: the driver doesn't queue these (ICloudFS.local_change_at).
 UNQUEUED_FILE_OPS = ("write", "truncate", "utime")
 UNIT_PROPERTIES = (
@@ -770,6 +771,8 @@ class StatusPublisher:
             self._clear_problems_under(path)
         elif event == "conflict":
             self._add_activity("conflict", path, at, to=target)
+        elif event == "folder-refreshed":
+            self._add_remote_changes(fields, fields.get("samples"), at)
         elif event.startswith("file-op:"):
             op = event[len("file-op:"):]
             if op in ("chmod", "chown", "open", "read", "readdir") or "reason" in fields:
@@ -893,6 +896,8 @@ class StatusPublisher:
         conditions = self._collect_conditions(engine, now, mono)
         content["conditions"] = conditions
         content["crawl"] = self._collect_crawl(engine, crawl_status, now)
+        check = getattr(engine, "folder_check", None)
+        content["folder_check"] = dict(check) if isinstance(check, dict) else None
         transfers = self._collect_transfers(engine)
         content["transfers"] = transfers[:MAX_TRANSFERS]
         content["transfers_total"] = len(transfers)
@@ -1046,16 +1051,20 @@ class StatusPublisher:
             for key in [key for key, row in self.problems.items() if row["op"] == "enumerate"]:
                 del self.problems[key]
         applied = last.get("applied") if isinstance(last.get("applied"), dict) else {}
+        self._add_remote_changes(applied, last.get("samples"), last.get("completed_at") or self.clock())
+
+    def _add_remote_changes(self, applied, samples, at):
+        """Add a "From iCloud" row for what a crawl or a folder refresh changed, if anything."""
         counts = [(name, applied.get(name) or 0) for name in ("added", "changed", "removed", "detached", "conflicts")]
         total = sum(count for _, count in counts)
         if not total:
             return
         detail = ", ".join("%d %s" % (count, name) for name, count in counts if count)
-        samples = last.get("samples") if isinstance(last.get("samples"), list) else []
+        samples = samples if isinstance(samples, list) else []
         self._add_activity(
             "remote_changes",
             None,
-            last.get("completed_at") or self.clock(),
+            at,
             count=total,
             sample=[name for name in samples if isinstance(name, str)][:3],
             detail=detail,
@@ -1237,6 +1246,14 @@ def _coerce_activity(raw):
     }
 
 
+def _coerce_folder_check(raw):
+    raw = _dict(raw)
+    state, path, at = _enum(raw.get("state"), FOLDER_CHECK_STATES), _path(raw.get("path")), _num(raw.get("at"))
+    if state is None or path is None or at is None:
+        return None
+    return {"path": path, "count": max(1, _int(raw.get("count"), 0) or 1), "state": state, "at": at}
+
+
 def _coerce_problem(raw):
     if not isinstance(raw, dict):
         return None
@@ -1357,6 +1374,7 @@ def coerce_snapshot(raw):
                 "error": _str(last.get("error"), SUMMARY_LIMIT),
             },
         },
+        "folder_check": _coerce_folder_check(raw.get("folder_check")),
         "transfers": transfers,
         "transfers_total": max(_int(raw.get("transfers_total"), 0) or 0, len(transfers)),
         "queue": {

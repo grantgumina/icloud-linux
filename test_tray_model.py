@@ -822,6 +822,23 @@ class FileRowTests(unittest.TestCase):
         self.assertFalse(view["rows"]["check"]["visible"])
         self.assertTrue(view["rows"]["check_now"]["sensitive"])
 
+    def test_folder_line(self):
+        _, snapshot, unit = inputs("idle")
+        cases = [
+            ({"path": "/Work/Foo", "count": 1, "state": "checking", "at": NOW - 900}, "Checking Foo\u2026"),
+            ({"path": "/Work/Foo", "count": 1, "state": "checked", "at": NOW - 5}, "Checked Foo \u00b7 just now"),
+            ({"path": "/Foo", "count": 3, "state": "checked", "at": NOW - 120},
+             "Checked Foo and 2 other opened folders \u00b7 2 min ago"),
+            ({"path": "/", "count": 1, "state": "failed", "at": NOW}, "Couldn't check iCloud Drive \u00b7 just now"),
+            ({"path": "/Foo", "count": 1, "state": "checked", "at": NOW - 301}, ""),
+            ({"path": "/Foo", "state": "nonsense", "at": NOW}, ""),
+            (None, ""),
+        ]
+        for check, expected in cases:
+            snapshot["folder_check"] = check
+            row = rebuild(snapshot, unit)["rows"]["folder_check"]
+            self.assertEqual((row["label"], row["visible"]), (expected, bool(expected)))
+
     def test_problems_show_eight_then_n_more(self):
         _, snapshot, unit = inputs("idle")
         snapshot["problems"] = [problem(index) for index in range(20)]

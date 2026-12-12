@@ -21,6 +21,8 @@ class FakeDrive:
 
     def __init__(self, folders):
         self.folders = folders
+        self.parents = {}
+        self.unknown = {"status": "ERROR"}
         self.requests = []
         self.fail = lambda ids: None
         self.session = self
@@ -36,9 +38,9 @@ class FakeDrive:
         response = requests.Response()
         response.status_code = 200
         response.json = lambda: [
-            {"drivewsid": i, "status": "OK", "items": [dict(item) for item in self.folders[i]]}
-            if i in self.folders else {"drivewsid": i, "status": "ID_INVALID"}
-            for i in ids
+            {"drivewsid": i, "status": "OK", "items": [dict(item) for item in self.folders[i]],
+             "parentId": self.parents.get(i, "parent")}
+            if i in self.folders else dict(self.unknown) for i in ids
         ]
         return response
 
@@ -190,6 +192,64 @@ class FolderRefreshTests(FolderTestCase):
         self.engine._refresh_folders(["/dir"])
         self.assertEqual(self.paths(), before)
 
+    def test_folder_deleted_on_icloud_is_removed_when_opened(self):
+        self.add_local_entry("/dir/a.md", "file", "a")
+        self.add_local_entry("/dir-2", "folder", "other")
+        self.list_dir().parents["dir-id"] = "TRASH_ROOT"
+        with self.assertLogs(self.logger, "INFO") as logs:
+            self.engine._refresh_folders(["/dir"])
+        self.assertEqual(self.paths(), ["/dir-2"])
+        self.assertFalse(self.mirror.exists("/dir"))
+        self.assertIn("folder-refreshed", " ".join(self.messages(logs)))
+
+    def test_unknown_folder_is_removed_only_if_its_parent_lacks_it_too(self):
+        drive = self.use_drive({ROOT: [item("dir-id", "dir", "FOLDER")]})
+        drive.unknown = {"status": "ID_INVALID", "items": [], "numberOfItems": 0}
+        self.engine._refresh_folders(["/dir"])
+        self.assertEqual(self.paths(), ["/dir"])
+        self.state.upsert_entry = Mock(wraps=self.state.upsert_entry)
+        drive.folders[ROOT] = []
+        self.engine._refresh_folders(["/dir"])
+        self.assertEqual(self.paths(), [])
+
+    def test_opening_the_parent_removes_deleted_folders_and_keeps_moved_ones(self):
+        for name in ("trashed", "moved"):
+            self.add_local_entry("/dir/" + name, "folder", name)
+            self.add_local_entry("/dir/%s/a.md" % name, "file", name + "-a")
+        drive = self.use_drive({"dir-id": [], "trashed": [], "moved": [item("moved-a", "a.md")]})
+        drive.parents["trashed"] = "TRASH_ROOT"
+        self.engine._refresh_folders(["/dir"])
+        self.assertEqual(self.paths(), ["/dir", "/dir/moved", "/dir/moved/a.md"])
+        self.assertEqual(len(drive.requests), 2)
+
+    def test_deleted_folder_with_unsent_changes_is_kept(self):
+        self.add_local_entry("/dir/sub", "folder", "s")
+        self.add_local_entry("/dir/sub/edited.md", "file", "e", dirty=True)
+        self.list_dir().parents["dir-id"] = "TRASH_ROOT"
+        self.engine._refresh_folders(["/dir"])
+        self.assertEqual(self.paths(), ["/dir", "/dir/sub", "/dir/sub/edited.md"])
+        self.state.mark_clean("/dir/sub/edited.md")
+        with self.engine._syncing("/dir/sub/edited.md"):
+            self.engine._refresh_folders(["/dir"])
+        self.assertEqual(len(self.paths()), 3)
+
+    def test_older_crawl_does_not_bring_a_deleted_folder_back(self):
+        started = int(time.time())
+        crawled = {
+            "dir-id": dict(meta("/dir", "dir-id", "folder", 0), listed_at=time.time()),
+            "a": dict(meta("/dir/a.md", "a"), listed_at=time.time()),
+        }
+        time.sleep(0.01)
+        self.list_dir().parents["dir-id"] = "TRASH_ROOT"
+        self.engine._refresh_folders(["/dir"])
+        self.engine._apply_remote_snapshot(crawled, crawl_started_at=started, crawl={"complete": True})
+        self.assertEqual(self.paths(), [])
+
+    def test_root_is_never_removed(self):
+        self.use_drive({ROOT: [item("dir-id", "dir", "FOLDER")]}).parents[ROOT] = "TRASH_ROOT"
+        self.engine._refresh_folders(["/"])
+        self.assertEqual(self.paths(), ["/dir"])
+
     def test_folder_icloud_did_not_list_is_left_alone(self):
         self.add_local_entry("/dir/a.md", "file", "a")
         self.use_drive({})
@@ -299,6 +359,18 @@ class OpenedFolderTests(FolderTestCase):
             taken += len(paths)
         self.assertLessEqual(taken, self.engine.OPENED_FOLDER_LIMIT + self.engine.ACTIVE_FOLDER_LIMIT)
 
+    def test_check_is_reported_for_opened_folders_only(self):
+        self.engine.note_folder_opened("/a")
+        self.engine.note_folder_opened("/b")
+        self.take()
+        check = self.engine.folder_check
+        self.assertEqual((check["path"], check["count"], check["state"]), ("/b", 2, "checking"))
+        self.engine._end_folder_check("checked")
+        self.assertEqual(self.engine.folder_check["state"], "checked")
+        self.engine.folder_listed_at.clear()
+        self.assertEqual(len(self.take()), 2)  # Still active: checked again, quietly.
+        self.assertEqual(self.engine.folder_check["state"], "checked")
+
     def test_ignored_when_not_wanted(self):
         self.engine.sync_paths = ["/wanted"]
         self.engine.note_folder_opened("/other")
@@ -325,4 +397,7 @@ class OpenedFolderTests(FolderTestCase):
         while not self.paths() and time.monotonic() < deadline:
             time.sleep(0.02)
         self.assertEqual(self.paths(), ["/new.md"])
+        while self.engine.folder_check["state"] == "checking" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual((self.engine.folder_check["path"], self.engine.folder_check["state"]), ("/", "checked"))
         self.assertTrue(os.path.exists(self.mirror.local_path("/new.md")))

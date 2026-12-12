@@ -9,6 +9,7 @@ import sqlite3
 import stat
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock
 
@@ -1211,6 +1212,161 @@ class LocalDesktopTrashTests(unittest.TestCase):
             self.assertEqual(entry["type"], kind, path)
             self.assertTrue(entry["dirty"], path)
             self.assertIsNone(entry["remote_drivewsid"], path)
+
+    # -- undoing a delete while it is being sent ----------------------------
+
+    def _send_delete(self, during):
+        """Run the upload pass; *during* runs while iCloud is working on the delete."""
+        nodes = []
+
+        def node_for(entry):
+            node = Mock()
+            node.move_to_trash.side_effect = during
+            nodes.append(entry["path"])
+            return node
+
+        self.engine._node_from_entry = Mock(side_effect=node_for)
+        for entry in [entry for entry in self.state.list_dirty_entries() if entry["tombstone"]]:
+            self.engine._sync_tombstone(entry)
+        return nodes
+
+    def _assert_uploads_as_new(self, path):
+        entry = self.state.get_entry(path)
+        self.assertIsNotNone(entry, path)
+        self.assertTrue(entry["dirty"], path)
+        self.assertFalse(entry["tombstone"], path)
+        self.assertIsNone(entry["remote_drivewsid"], path)
+        self.assertIsNone(entry["synced_path"], path)
+
+    def test_undo_while_delete_is_sent_uploads_again(self):
+        self._add_entry("/proj", "folder")
+        self._add_entry("/proj/sub", "folder")
+        self._add_entry("/proj/sub/b.txt", content=b"bb")
+        self.fs.rename("/proj", self.TRASH + "/files/proj")
+
+        self._send_delete(lambda: self.fs.rename(self.TRASH + "/files/proj", "/proj"))
+
+        for path in ("/proj", "/proj/sub", "/proj/sub/b.txt"):
+            self._assert_uploads_as_new(path)
+        self.assertEqual(self.fs.read("/proj/sub/b.txt", 100, 0), b"bb")
+
+    def test_undo_of_an_empty_folder_while_delete_is_sent(self):
+        self._add_entry("/Foo", "folder")
+        self.fs.rename("/Foo", self.TRASH + "/files/Foo")
+        self._send_delete(lambda: self.fs.rename(self.TRASH + "/files/Foo", "/Foo"))
+        self._assert_uploads_as_new("/Foo")
+
+    def test_undo_and_rename_while_delete_is_sent(self):
+        self._add_entry("/a.txt", content=b"hello")
+        self.fs.rename("/a.txt", self.TRASH + "/files/a.txt")
+
+        def undo():
+            self.fs.rename(self.TRASH + "/files/a.txt", "/a.txt")
+            self.fs.rename("/a.txt", "/b.txt")
+
+        self._send_delete(undo)
+        self.assertIsNone(self.state.get_entry("/a.txt"))
+        self._assert_uploads_as_new("/b.txt")
+
+    def test_file_created_again_while_delete_is_sent_is_kept(self):
+        self._add_entry("/a.txt", content=b"old")
+        self.fs.unlink("/a.txt")
+
+        def create():
+            self.fs.create("/a.txt", 0o644)
+            self.fs.write("/a.txt", b"new", 0)
+
+        self._send_delete(create)
+        self._assert_uploads_as_new("/a.txt")
+
+    def test_undo_then_delete_again_while_delete_is_sent(self):
+        self._add_entry("/a.txt")
+        self.fs.rename("/a.txt", self.TRASH + "/files/a.txt")
+
+        def undo_redo():
+            self.fs.rename(self.TRASH + "/files/a.txt", "/a.txt")
+            self.fs.rename("/a.txt", self.TRASH + "/files/a.txt")
+
+        self._send_delete(undo_redo)
+        self.assertEqual(self.state.list_entries(), [])
+
+    def test_undo_before_its_turn_in_the_upload_pass_sends_no_delete(self):
+        self._add_entry("/a.txt")
+        self._add_entry("/b.txt")
+        self.fs.unlink("/a.txt")
+        self.fs.rename("/b.txt", self.TRASH + "/files/b.txt")
+
+        sent = self._send_delete(lambda: self.fs.rename(self.TRASH + "/files/b.txt", "/b.txt"))
+
+        self.assertEqual(sent, ["/a.txt"])
+        self.assertEqual(self.state.get_entry("/b.txt")["remote_drivewsid"], "remote-/b.txt")
+
+    def test_undone_folder_keeps_the_identity_of_what_is_inside(self):
+        self._add_entry("/proj", "folder")
+        self._add_entry("/proj/a.txt", content=b"same")
+        self._add_entry("/proj/b.txt", content=b"same")
+        for name in ("a", "b"):
+            path = "/proj/%s.txt" % name
+            self.state.mark_hydrated(path, self.mirror.file_sha256(path))
+        self.fs.rename("/proj", self.TRASH + "/files/proj")
+        self.mirror.write(self.TRASH + "/files/proj/b.txt", b"edited", 0)
+
+        self.assertEqual(self.fs.rename(self.TRASH + "/files/proj", "/proj"), 0)
+
+        a, b = self.state.get_entry("/proj/a.txt"), self.state.get_entry("/proj/b.txt")
+        self.assertEqual(a["remote_drivewsid"], "remote-/proj/a.txt")
+        self.assertFalse(a["dirty"])
+        self.assertEqual(b["remote_drivewsid"], "remote-/proj/b.txt")
+        self.assertTrue(b["dirty"])
+
+    def test_undone_folder_whose_moved_in_file_was_already_deleted(self):
+        self._add_entry("/proj", "folder")
+        self._add_entry("/proj/in.txt", synced_path="/elsewhere/in.txt")
+        self._add_entry("/proj/also.txt", synced_path="/elsewhere/also.txt")
+        self.fs.rename("/proj", self.TRASH + "/files/proj")
+        self.state.remove_entry("/proj/in.txt")  # its own delete already synced
+
+        self.fs.rename(self.TRASH + "/files/proj", "/proj")
+
+        self._assert_uploads_as_new("/proj/in.txt")
+        also = self.state.get_entry("/proj/also.txt")
+        self.assertFalse(also["tombstone"])
+        self.assertEqual(also["remote_drivewsid"], "remote-/proj/also.txt")
+        self.assertEqual(also["synced_path"], "/elsewhere/also.txt")
+
+    def test_undo_racing_the_end_of_a_delete_never_strands_anything(self):
+        for attempt in range(60):
+            root = "/proj%d" % attempt
+            self._add_entry(root, "folder")
+            for name in "abcdef":
+                self._add_entry(root + "/" + name, content=b"x")
+            trashed = self.TRASH + "/files" + root
+            self.fs.rename(root, trashed)
+            undo = threading.Thread(
+                target=lambda: (time.sleep((attempt % 20) / 4000), self.fs.rename(trashed, root))
+            )
+            undo.start()
+            self._send_delete(lambda: None)
+            undo.join()
+            entries = self.state._fetch_subtree(root)
+            self.assertEqual(len(entries), 7, attempt)
+            ids = {entry["remote_drivewsid"] is None for entry in entries}
+            self.assertEqual(len(ids), 1, "mixed identities in attempt %d" % attempt)
+            self.assertFalse(any(entry["tombstone"] for entry in entries))
+
+    def test_startup_reports_what_is_not_being_synced(self):
+        self._add_entry("/docs", "folder")
+        self._add_entry("/docs/a.txt")
+        self.mirror.ensure_dir("/Foo")
+        self.mirror.write("/Foo/x", b"x", 0)
+        self.mirror.write("/docs/lost.txt", b"x", 0)
+        self.mirror.write(self.TRASH + "/files/t", b"x", 0)
+
+        found = self.engine._report_untracked({entry["path"] for entry in self.state.list_entries()})
+
+        self.assertEqual(sorted(found), ["/Foo", "/docs/lost.txt"])
+        self.assertIsNone(self.state.get_entry("/Foo"))
+        self.assertTrue(self.mirror.exists("/Foo/x"))
 
     # -- emptying trash ----------------------------------------------------
 

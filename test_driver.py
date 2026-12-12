@@ -1334,6 +1334,57 @@ class LocalDesktopTrashTests(unittest.TestCase):
         self.assertEqual(also["remote_drivewsid"], "remote-/proj/also.txt")
         self.assertEqual(also["synced_path"], "/elsewhere/also.txt")
 
+    def test_undone_folder_changed_on_icloud_makes_no_conflict_copy(self):
+        self._add_entry("/proj", "folder")
+        self.fs.rename("/proj", self.TRASH + "/files/proj")
+        self.fs.rename(self.TRASH + "/files/proj", "/proj")
+
+        entry = self.state.get_entry("/proj")
+        self.assertFalse(entry["dirty"])
+        meta = {**entry, "remote_etag": "newer"}
+        applied = self.engine._apply_listed({entry["remote_drivewsid"]: meta}, int(time.time()) + 5)
+
+        self.assertEqual(applied["conflicts"], 0)
+        self.assertEqual([e["path"] for e in self.state.list_entries()], ["/proj"])
+
+    def test_undone_item_is_not_removed_by_a_crawl_that_saw_it_deleted(self):
+        self._add_entry("/proj", "folder")
+        self._add_entry("/proj/a.txt")
+        self.state.mark_hydrated("/proj/a.txt", self.mirror.file_sha256("/proj/a.txt"))
+        self.fs.rename("/proj", self.TRASH + "/files/proj")
+
+        def undo_then_crawl():
+            self.fs.rename(self.TRASH + "/files/proj", "/proj")
+            for started in (int(time.time()) - 60, int(time.time()) + 60):
+                self.engine._apply_remote_snapshot({}, crawl_started_at=started)
+
+        self._send_delete(undo_then_crawl)
+
+        self._assert_uploads_as_new("/proj")
+        self._assert_uploads_as_new("/proj/a.txt")
+        self.assertTrue(self.mirror.exists("/proj/a.txt"))
+
+    def test_undone_delete_that_timed_out(self):
+        for answer, worked in (
+            ({"drivewsid": "x", "parentId": "TRASH_ROOT"}, True),
+            ({"status": "ID_INVALID"}, True),
+            (RuntimeError("timed out"), True),
+            ({"drivewsid": "x", "parentId": "root"}, False),
+        ):
+            with self.subTest(answer=answer):
+                self._add_entry("/proj", "folder")
+                self.fs.rename("/proj", self.TRASH + "/files/proj")
+                self.api.drive.get_node_data = Mock(side_effect=[answer])
+
+                def undo_then_fail():
+                    self.fs.rename(self.TRASH + "/files/proj", "/proj")
+                    raise RuntimeError("timed out")
+
+                self._send_delete(undo_then_fail)
+                remote_id = self.state.get_entry("/proj")["remote_drivewsid"]
+                self.assertEqual(remote_id, None if worked else "remote-/proj")
+                self.state.remove_subtree("/proj")
+
     def test_undo_racing_the_end_of_a_delete_never_strands_anything(self):
         for attempt in range(60):
             root = "/proj%d" % attempt

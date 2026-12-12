@@ -2012,6 +2012,8 @@ class ICloudSyncEngine:
                 self.state.clear_remote_identity(entry["path"])
                 applied["detached"] += 1
                 continue
+            if self._is_syncing(entry["path"]):
+                continue
             synced_at = entry.get("last_synced_at")
             if (
                 crawl_started_at is not None
@@ -2680,7 +2682,7 @@ class ICloudSyncEngine:
                 or entry["dirty"]
                 or entry["tombstone"]
                 or not entry["remote_drivewsid"]
-                or path in self.syncing_paths
+                or self._is_syncing(path)
                 or (entry["last_synced_at"] or 0) >= int(listed_at)
                 or self.listed_at.get(entry["remote_drivewsid"], 0) >= listed_at
             ):
@@ -2748,7 +2750,23 @@ class ICloudSyncEngine:
         current = self.state.get_entry_by_remote_id(entry["remote_drivewsid"])
         return current is not None and not current["tombstone"]
 
+    def _is_syncing(self, path):
+        """Say whether *path*, or a folder it is in, is being uploaded or deleted right now."""
+        return any(path == busy or path.startswith(busy + "/") for busy in list(self.syncing_paths))
+
     def _sync_tombstone(self, entry):
+        with self._syncing(entry["path"]):
+            self._sync_tombstone_now(entry)
+
+    def _failed_delete_worked(self, entry):
+        """Say whether a delete that failed, for example by timing out, may have reached iCloud."""
+        try:
+            data = self.drive.get_node_data(entry["remote_drivewsid"], entry.get("remote_shareid"))
+        except Exception:
+            return True
+        return self._answer_says_gone(data) or not data.get("drivewsid")
+
+    def _sync_tombstone_now(self, entry):
         if self._delete_undone(entry):
             self._log_sync("delete-undone", path=entry["path"])
             return
@@ -2764,6 +2782,12 @@ class ICloudSyncEngine:
             except Exception as exc:
                 self._note_api_error(exc, "delete", entry["path"])
                 self.logger.error("Failed moving remote path %s to iCloud trash: %s", entry["path"], exc)
+                # A delete is simply tried again, but one undone meanwhile
+                # isn't. If it did reach iCloud, the restored item has to be
+                # uploaded, or it would soon be removed here as well.
+                if self._delete_undone(entry) and self._failed_delete_worked(entry):
+                    self._retire_remote_id(entry["remote_drivewsid"])
+                    self.state.finish_delete(entry)
                 return
         kept = self.state.finish_delete(entry)
         self._log_sync("delete-complete", path=entry["path"])
@@ -3179,7 +3203,7 @@ class ICloudFS(Fuse):
         """
         existing = self.state.get_entry(path)
         known = before.get(path)
-        if path != root and known and known["remote_drivewsid"] and known["type"] == entry_type:
+        if known and known["remote_drivewsid"] and known["type"] == entry_type:
             # The entry whose delete would have taken this one along: its own,
             # or its folder's (see _move_into_local_trash()).
             deleted = existing if existing and existing["tombstone"] else None
@@ -3199,6 +3223,8 @@ class ICloudFS(Fuse):
                         "size": 0 if entry_type == "folder" else stats.st_size,
                         "mtime": int(stats.st_mtime),
                         "local_sha256": checksum,
+                        # A crawl running now may have seen it deleted.
+                        "last_synced_at": int(time.time()),
                     }
                 )
                 return

@@ -1614,6 +1614,27 @@ class PendingMoveTests(DesktopTestCase):
                 self.assertEqual(entry["synced_path"], "/proj")
                 self.state.remove_subtree(target)
 
+    def test_rename_that_fails_after_the_move_is_all_that_is_left(self):
+        self._add_entry("/dest", "folder")
+        self._add_entry("/proj", "folder")
+        self._add_entry("/proj/a.txt")
+        self._add_entry("/f.txt")
+        self.fs.rename("/proj", "/dest/new")
+        self.fs.rename("/f.txt", "/dest/g.txt")
+        self._answer({"status": "OK", "etag": "e2"}, {"status": "UNKNOWN"}, {"status": "OK", "etag": "e2"}, {"status": "UNKNOWN"})
+        self.engine.sync_dirty_entries()
+        entries = [self.state.get_entry(path) for path in ("/dest/new", "/dest/new/a.txt", "/dest/g.txt")]
+        self.assertEqual([e["synced_path"] for e in entries], ["/dest/proj", "/dest/proj/a.txt", "/dest/f.txt"])
+
+        applied = self.engine._apply_listed(self._listed(*entries), int(time.time()) + 5)
+
+        self.assertEqual(applied["conflicts"], 0)
+        self.assertEqual(self._paths(), ["/dest", "/dest/g.txt", "/dest/new", "/dest/new/a.txt"])
+        self._answer({"status": "OK", "etag": "e3"})
+        self.engine._sync_directory(self.state.get_entry("/dest/new"))
+        self.assertEqual(self.sent, [("rename", "e2", "new")])
+        self.assertFalse(self.state.get_entry("/dest/new")["dirty"])
+
     def test_moved_file_that_changed_on_icloud_is_not_replaced(self):
         self._add_entry("/a.txt")
         self._add_entry("/dest", "folder")

@@ -2931,6 +2931,26 @@ class ICloudSyncEngine:
             return True
         return self._answer_says_gone(data) or not data.get("drivewsid")
 
+    def _move_to_remote_trash(self, node):
+        """Move *node* to iCloud's trash; raise if iCloud refuses.
+
+        iCloud answers 200 even then, with the reason in the item's status. It
+        is ETAG_CONFLICT when the item changed since it was last listed, which
+        for a folder only takes a file being added. The item was deleted here
+        all the same, and stays in Recently Deleted, so use its current etag.
+        """
+        for attempt in range(3):
+            answer = node.move_to_trash()
+            items = answer.get("items") if isinstance(answer, dict) else None
+            item = items[0] if items else {}
+            status = item.get("status") or "OK"
+            if status == "OK" or self._answer_says_gone(item):
+                return
+            if status != "ETAG_CONFLICT" or not item.get("etag"):
+                break
+            node.data["etag"] = item["etag"]
+        raise RuntimeError("iCloud refused to delete it (%s)" % status)
+
     def _sync_tombstone_now(self, entry):
         if self._delete_undone(entry):
             self._log_sync("delete-undone", path=entry["path"])
@@ -2942,7 +2962,7 @@ class ICloudSyncEngine:
                 # Move to iCloud Drive's "Recently Deleted" (recoverable for
                 # ~30 days, like deleting on a Mac or iCloud.com) rather than
                 # deleting permanently.
-                node.move_to_trash()
+                self._move_to_remote_trash(node)
                 self._retire_remote_id(entry["remote_drivewsid"])
             except Exception as exc:
                 self._note_api_error(exc, "delete", entry["path"])

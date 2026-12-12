@@ -840,6 +840,18 @@ class SyncState:
                 )
             self.conn.commit()
 
+    def note_remote_moved(self, path, old, new):
+        """Record that iCloud now has the item at *path*, and what is in it, at *new* instead of *old*."""
+        with self.lock:
+            for entry in self._fetch_subtree(path):
+                synced_path = entry["synced_path"] or ""
+                if synced_path == old or synced_path.startswith(old.rstrip("/") + "/"):
+                    self.conn.execute(
+                        "UPDATE entries SET synced_path = ? WHERE path = ?",
+                        (new + synced_path[len(old):], entry["path"]),
+                    )
+            self.conn.commit()
+
     def set_remote_etag(self, remote_drivewsid, etag):
         with self.lock:
             self.conn.execute(
@@ -3118,6 +3130,11 @@ class ICloudSyncEngine:
                 node = self._refresh_node_by_id(
                     entry["remote_drivewsid"],
                     entry.get("remote_shareid"),
+                )
+            if old_name != new_name:
+                # If the rename fails, only that is left to do.
+                self.state.note_remote_moved(
+                    entry["path"], synced_path, normalize_icloud_path(new_parent + "/" + old_name)
                 )
         if old_name != new_name:
             if self._send_change(node, "rename", lambda: node.rename(new_name), insist=insist):

@@ -966,7 +966,9 @@ class RevalidateOnOpenTests(unittest.TestCase):
             engine.shutdown()
 
 
-class LocalDesktopTrashTests(unittest.TestCase):
+class DesktopTestCase(unittest.TestCase):
+    """A mounted folder with a fake iCloud behind it."""
+
     TRASH = "/.Trash-1000"
 
     def setUp(self):
@@ -1021,6 +1023,8 @@ class LocalDesktopTrashTests(unittest.TestCase):
     def _trash_entries(self):
         return [e["path"] for e in self.state.list_entries() if is_desktop_trash_path(e["path"])]
 
+
+class LocalDesktopTrashTests(DesktopTestCase):
     # -- detection ---------------------------------------------------------
 
     def test_trash_detection_matches_any_uid(self):
@@ -1541,6 +1545,143 @@ class LocalDesktopTrashTests(unittest.TestCase):
         self.engine._apply_remote_snapshot({})
 
         self.assertTrue(self.mirror.exists(old))
+
+
+class PendingMoveTests(DesktopTestCase):
+    """Moves and renames made here that iCloud refuses, or that a check overtakes."""
+
+    def _listed(self, *entries, **changes):
+        meta = {}
+        for entry in entries:
+            meta[entry["remote_drivewsid"]] = {**entry, "path": entry["synced_path"], **changes}
+            meta[entry["remote_drivewsid"]]["parent_path"] = os.path.dirname(entry["synced_path"]) or "/"
+        return meta
+
+    def _paths(self):
+        return [entry["path"] for entry in self.state.list_entries()]
+
+    def _answer(self, *answers):
+        self.sent = []
+        answers = list(answers)
+
+        def move(nodes, destination):
+            self.sent.append(("move", nodes[0].data["etag"]))
+            return {"items": [answers.pop(0)]}
+
+        def rename(remote_id, etag, name):
+            self.sent.append(("rename", etag, name))
+            return {"items": [answers.pop(0)]}
+
+        self.api.drive.move_nodes_to_node = Mock(side_effect=move)
+        self.api.drive.rename_items = Mock(side_effect=rename)
+
+    def test_refused_move_is_sent_again_with_the_current_etag(self):
+        self._add_entry("/proj", "folder")
+        self._add_entry("/dest", "folder")
+        self.fs.rename("/proj", "/dest/proj")
+        self._answer({"status": "ETAG_CONFLICT", "etag": "newer"}, {"status": "OK", "etag": "newest"})
+
+        self.engine.sync_dirty_entries()
+
+        self.assertEqual(self.sent, [("move", "etag"), ("move", "newer")])
+        entry = self.state.get_entry("/dest/proj")
+        self.assertFalse(entry["dirty"])
+        self.assertEqual((entry["synced_path"], entry["remote_etag"]), ("/dest/proj", "newest"))
+
+    def test_move_with_a_new_name_renames_with_the_etag_from_the_move(self):
+        self._add_entry("/proj", "folder")
+        self._add_entry("/dest", "folder")
+        self.fs.rename("/proj", "/dest/new")
+        self._answer({"status": "OK", "etag": "e2"}, {"status": "ETAG_CONFLICT", "etag": "e3"}, {"status": "OK", "etag": "e4"})
+
+        self.engine.sync_dirty_entries()
+
+        self.assertEqual(self.sent, [("move", "etag"), ("rename", "e2", "new"), ("rename", "e3", "new")])
+        self.assertEqual(self.state.get_entry("/dest/new")["remote_etag"], "e4")
+
+    def test_refused_move_or_rename_stays_pending(self):
+        self._add_entry("/dest", "folder")
+        for target in ("/dest/proj", "/renamed"):
+            with self.subTest(target=target):
+                self._add_entry("/proj", "folder")
+                self.fs.rename("/proj", target)
+                self._answer({"status": "UNKNOWN"})
+
+                self.engine.sync_dirty_entries()
+
+                entry = self.state.get_entry(target)
+                self.assertTrue(entry["dirty"])
+                self.assertEqual(entry["synced_path"], "/proj")
+                self.state.remove_subtree(target)
+
+    def test_moved_file_that_changed_on_icloud_is_not_replaced(self):
+        self._add_entry("/a.txt")
+        self._add_entry("/dest", "folder")
+        self.fs.rename("/a.txt", "/dest/a.txt")
+        self._answer({"status": "ETAG_CONFLICT", "etag": "edited-elsewhere"})
+
+        self.engine.sync_dirty_entries()
+
+        self.assertEqual(self.sent, [("move", "etag")])
+        self.api.drive.delete_items.assert_not_called()
+        self.api.drive.send_file.assert_not_called()
+        entry = self.state.get_entry("/dest/a.txt")
+        self.assertTrue(entry["dirty"])
+        self.assertEqual(entry["remote_etag"], "etag")
+
+    def test_check_before_a_folders_move_is_sent_leaves_it_alone(self):
+        for target in ("/new", "/dest/proj"):
+            with self.subTest(target=target):
+                self._add_entry("/dest", "folder")
+                self._add_entry("/proj", "folder")
+                self._add_entry("/proj/a.txt")
+                self._add_entry("/proj/sub", "folder")
+                self.fs.rename("/proj", target)
+                inside = [self.state.get_entry(target + name) for name in ("", "/a.txt", "/sub")]
+                listed = self._listed(*inside, remote_etag="newer")
+                # Someone added this one on another device meanwhile.
+                listed["added"] = {**inside[1], "path": "/proj/added.txt", "remote_drivewsid": "added", "parent_path": "/proj"}
+
+                applied = self.engine._apply_listed(listed, int(time.time()) + 5)
+
+                self.assertEqual(applied["conflicts"], 0)
+                self.assertEqual(self._paths(), sorted(["/dest", target, target + "/a.txt", target + "/sub"]))
+                self.assertFalse(self.mirror.exists("/proj"))
+                self.assertTrue(self.mirror.exists(target + "/a.txt"))
+                self.assertTrue(self.state.get_entry(target)["dirty"])
+                for path in ("/dest", target):
+                    self.state.remove_subtree(path)
+                    self.mirror.remove_tree(path)
+
+    def test_folder_moved_both_here_and_elsewhere_is_still_a_conflict(self):
+        self._add_entry("/proj", "folder")
+        self.fs.rename("/proj", "/mine")
+        entry = self.state.get_entry("/mine")
+        listed = {entry["remote_drivewsid"]: {**entry, "path": "/theirs", "parent_path": "/"}}
+
+        applied = self.engine._apply_listed(listed, int(time.time()) + 5)
+
+        self.assertEqual(applied["conflicts"], 1)
+
+    def test_file_moved_here_and_edited_elsewhere_is_still_a_conflict(self):
+        self._add_entry("/a.txt")
+        self.fs.rename("/a.txt", "/b.txt")
+        listed = self._listed(self.state.get_entry("/b.txt"), remote_etag="newer")
+
+        applied = self.engine._apply_listed(listed, int(time.time()) + 5)
+
+        self.assertEqual(applied["conflicts"], 1)
+
+    def test_folder_moved_elsewhere_is_moved_here(self):
+        self._add_entry("/proj", "folder")
+        self._add_entry("/proj/a.txt")
+        folder, child = self.state.get_entry("/proj"), self.state.get_entry("/proj/a.txt")
+        listed = {
+            "remote-/proj": {**folder, "path": "/new"},
+            "remote-/proj/a.txt": {**child, "path": "/new/a.txt", "parent_path": "/new"},
+        }
+        self.engine._apply_listed(listed, int(time.time()) + 5)
+        self.assertEqual(self._paths(), ["/new", "/new/a.txt"])
 
 
 class ICloudFSPathPolicyTests(unittest.TestCase):

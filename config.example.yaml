@@ -75,7 +75,7 @@ auto_sync: true
 #                   unsynced local edits are never touched.
 #                   Opening a folder also re-lists it in the background, and
 #                   again about once a minute while it is in use. Opening
-#                   a folder waits up to a second for iCloud's answer; if
+#                   a folder waits up to two seconds for iCloud's answer; if
 #                   that takes longer, or many folders are opened in a row,
 #                   changes show up the next time the folder is read.
 revalidate_on_open: false

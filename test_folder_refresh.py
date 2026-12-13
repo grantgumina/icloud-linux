@@ -414,7 +414,8 @@ class OpenedFolderTests(FolderTestCase):
         self.engine.revalidate_on_open = True
 
     def take(self):
-        return self.engine._take_folders_to_refresh()
+        """What the two folder threads would check now."""
+        return self.engine._take_opened_folders() or self.engine._take_active_folders()
 
     def test_opened_folder_is_due_once_then_again_while_active(self):
         self.engine.note_folder_opened("/a")
@@ -427,6 +428,29 @@ class OpenedFolderTests(FolderTestCase):
         self.engine.active_folders["/a"] -= self.engine.ACTIVE_FOLDER_SECONDS + 1
         self.assertEqual(self.take(), [])
 
+    def test_opened_folder_is_not_held_up_by_a_check_of_active_ones(self):
+        self.engine.ACTIVE_FOLDER_POLL_SECONDS = 0.05
+        fs = self.start({ROOT: [item("n", "new.md"), item("d1", "one", "FOLDER"), item("d2", "two", "FOLDER")],
+                         "d1": [], "d2": []})
+        for path in ("/", "/one", "/two"):
+            self.names(fs, path)
+        slow = []
+
+        def fail(ids):
+            if len(ids) > 1:
+                slow.append(ids)
+                time.sleep(2)
+        self.drive.fail = fail
+        with self.engine.folders_lock:
+            self.engine.folder_listed_at.clear()
+        deadline = time.monotonic() + 5
+        while not slow and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.drive.folders["d1"].append(item("m", "more.md"))
+        names, took = self.names(fs, "/one")
+        self.assertEqual((names, len(slow)), (["more.md"], 1))
+        self.assertLess(took, 0.8)
+
     def test_walking_the_whole_drive_is_bounded(self):
         for n in range(1000):
             self.engine.note_folder_opened(f"/{n}")
@@ -437,6 +461,7 @@ class OpenedFolderTests(FolderTestCase):
                 break
             self.assertLessEqual(len(paths), self.engine.FOLDERS_PER_REQUEST)
             taken += len(paths)
+            self.engine.folder_listed_at.update(dict.fromkeys(paths, time.monotonic()))
         self.assertLessEqual(taken, self.engine.OPENED_FOLDER_LIMIT + self.engine.ACTIVE_FOLDER_LIMIT)
 
     def test_check_is_reported_for_opened_folders_only(self):

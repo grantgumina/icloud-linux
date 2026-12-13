@@ -1187,12 +1187,14 @@ class ICloudSyncEngine:
     ACTIVE_FOLDER_SECONDS = 1800
     ACTIVE_FOLDER_INTERVAL_SECONDS = 60
     ACTIVE_FOLDER_LIMIT = 50
+    ACTIVE_FOLDER_POLL_SECONDS = 10
     # A folder opened again this soon after a check is not checked again.
     FOLDER_FRESH_SECONDS = 10
     # Opening a folder waits this long for its check, so that the listing is
     # current. Only a few opens in a row wait, so that a program walking many
     # folders isn't held up, and none do for a while after a check was too slow.
-    FOLDER_WAIT_SECONDS = 1.0
+    # iCloud needs about a second for a folder it wasn't asked about recently.
+    FOLDER_WAIT_SECONDS = 2.0
     FOLDER_WAITS_LIMIT = 4
     FOLDER_WAITS_WINDOW_SECONDS = 10
     FOLDER_SLOW_SECONDS = 30
@@ -1487,11 +1489,13 @@ class ICloudSyncEngine:
         refresh_thread.start()
         self.threads.extend([upload_thread, refresh_thread])
         if self.revalidate_on_open:
-            folder_thread = threading.Thread(
-                target=self._folder_refresh_loop, name="icloud-folder-refresh", daemon=True
-            )
-            folder_thread.start()
-            self.threads.append(folder_thread)
+            for name, loop in (
+                ("icloud-folder-refresh", self._opened_folders_loop),
+                ("icloud-active-folders", self._active_folders_loop),
+            ):
+                folder_thread = threading.Thread(target=loop, name=name, daemon=True)
+                folder_thread.start()
+                self.threads.append(folder_thread)
 
     def shutdown(self):
         with self.shutdown_lock:
@@ -2856,12 +2860,27 @@ class ICloudSyncEngine:
             if not self.folders_checked.wait_for(lambda: not pending(), self.FOLDER_WAIT_SECONDS):
                 self.folder_no_wait_until = time.monotonic() + self.FOLDER_SLOW_SECONDS
 
-    def _take_folders_to_refresh(self):
-        """Return up to one request's worth of folders that are due, opened ones first."""
+    def _take_opened_folders(self):
+        """Return up to one request's worth of folders that wait for a check after being opened."""
         now = time.monotonic()
         with self.folders_lock:
             if now < self.folder_checks_paused_until:
                 return []
+            due = list(self.opened_folders)[:self.FOLDERS_PER_REQUEST]
+            if due:
+                self.folder_check = {
+                    "path": due[-1], "count": len(due), "state": "checking", "at": time.time(),
+                }
+            for path in due:
+                del self.opened_folders[path]
+                self.folder_listed_at[path] = now
+            self.folders_checking.update(due)
+        return due
+
+    def _take_active_folders(self):
+        """Return up to one request's worth of active folders that are due for another check."""
+        now = time.monotonic()
+        with self.folders_lock:
             self.active_folders = {
                 path: opened for path, opened in self.active_folders.items()
                 if now - opened < self.ACTIVE_FOLDER_SECONDS
@@ -2870,22 +2889,12 @@ class ICloudSyncEngine:
                 path: listed for path, listed in self.folder_listed_at.items()
                 if now - listed < max(self.ACTIVE_FOLDER_INTERVAL_SECONDS, self.revalidate_ttl_seconds)
             }
-            due = list(self.opened_folders)
-            due += [
+            if now < self.folder_checks_paused_until:
+                return []
+            return [
                 path for path in reversed(self.active_folders)
-                if path not in self.opened_folders and path not in self.folder_listed_at
-            ]
-            due = due[:self.FOLDERS_PER_REQUEST]
-            opened = [path for path in due if path in self.opened_folders]
-            if opened:
-                self.folder_check = {
-                    "path": opened[-1], "count": len(opened), "state": "checking", "at": time.time(),
-                }
-            for path in due:
-                self.opened_folders.pop(path, None)
-                self.folder_listed_at[path] = now
-            self.folders_checking.update(due)
-        return due
+                if path not in self.folder_listed_at and path not in self.opened_folders
+            ][:self.FOLDERS_PER_REQUEST]
 
     def _folders_done(self, paths, seconds):
         """Wake the opens that wait for *paths*, whose check took this many *seconds*."""
@@ -2896,7 +2905,7 @@ class ICloudSyncEngine:
             self.folders_checking.difference_update(paths)
             self.folders_checked.notify_all()
 
-    def _folder_refresh_loop(self):
+    def _opened_folders_loop(self):
         while not self.stop_event.is_set():
             self.folder_opened_event.wait(10)
             self.folder_opened_event.clear()
@@ -2904,25 +2913,49 @@ class ICloudSyncEngine:
             if self.stop_event.wait(0.1):
                 return
             while not self.stop_event.is_set() and self.auth_expired_since is None:
-                paths = self._take_folders_to_refresh()
+                paths = self._take_opened_folders()
                 if not paths:
                     break
                 started = time.monotonic()
                 try:
-                    self._refresh_folders(paths)
-                    self._end_folder_check("checked")
-                except Exception as exc:
-                    self._end_folder_check("failed")
-                    if self._note_api_error(exc, "folder-refresh") == "throttled":
-                        with self.folders_lock:
-                            self.folder_checks_paused_until = (
-                                time.monotonic() + self.THROTTLED_FOLDER_PAUSE_SECONDS
-                            )
-                            self.opened_folders.clear()
-                    self.logger.warning("Could not refresh opened folders: %s", _error_summary(exc))
-                    break
+                    ok = self._check_folders(paths)
+                    self._end_folder_check("checked" if ok else "failed")
                 finally:
                     self._folders_done(paths, time.monotonic() - started)
+                if not ok:
+                    break
+
+    def _active_folders_loop(self):
+        """Re-list active folders now and then.
+
+        On its own thread: iCloud takes longer the more folders a request has,
+        and somebody may be waiting for one they just opened.
+        """
+        while not self.stop_event.wait(self.ACTIVE_FOLDER_POLL_SECONDS):
+            if self.auth_expired_since is not None:
+                continue
+            paths = self._take_active_folders()
+            if not paths:
+                continue
+            started = time.monotonic()
+            self._check_folders(paths)
+            # Noted afterwards, so that opening one of them meanwhile checks it by itself.
+            with self.folders_lock:
+                for path in paths:
+                    self.folder_listed_at[path] = max(started, self.folder_listed_at.get(path, 0))
+
+    def _check_folders(self, paths):
+        """Run _refresh_folders(); return False if it failed. Pauses the checks if iCloud throttled it."""
+        try:
+            self._refresh_folders(paths)
+            return True
+        except Exception as exc:
+            if self._note_api_error(exc, "folder-refresh") == "throttled":
+                with self.folders_lock:
+                    self.folder_checks_paused_until = time.monotonic() + self.THROTTLED_FOLDER_PAUSE_SECONDS
+                    self.opened_folders.clear()
+            self.logger.warning("Could not refresh opened folders: %s", _error_summary(exc))
+            return False
 
     def _end_folder_check(self, state):
         check = self.folder_check

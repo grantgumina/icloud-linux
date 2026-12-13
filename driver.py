@@ -3297,7 +3297,7 @@ class ICloudSyncEngine:
         )
         regular = sorted(
             [entry for entry in dirty_entries if not entry["tombstone"]],
-            key=lambda entry: (entry["type"] != "folder", entry["path"].count("/"), entry["path"]),
+            key=lambda entry: (not self._is_directory_type(entry["type"]), entry["path"].count("/"), entry["path"]),
         )
 
         regular = self._moves_first(regular)
@@ -3323,7 +3323,7 @@ class ICloudSyncEngine:
             fresh = self.state.get_entry(entry["path"])
             if fresh is None or fresh["tombstone"] or not fresh["dirty"]:
                 continue
-            if fresh["type"] == "folder":
+            if self._is_directory_type(fresh["type"]):
                 self._sync_directory(fresh)
             else:
                 self._sync_file(fresh)
@@ -3916,9 +3916,8 @@ class ICloudSyncEngine:
             or (
                 entry.get("remote_etag")
                 and entry["remote_etag"] != meta["remote_etag"]
-                # A folder's changes with every file added to it, which is no
-                # reason to bring back a folder that was deleted here.
-                and not (entry["tombstone"] and self._is_directory_type(entry["type"]))
+                # A folder's changes with every file added to it, by this computer too.
+                and not self._is_directory_type(entry["type"])
             )
         )
 
@@ -5024,7 +5023,8 @@ class ICloudFS(Fuse):
                 if not self.mirror.exists(path):
                     return -errno.ENOENT
                 self.mirror.set_mtime(path, int(mtime))
-                if self.state.get_entry(path):
+                entry = self.state.get_entry(path)
+                if entry and entry["type"] == "file":  # iCloud has no such time for folders.
                     self.state.mark_dirty(path, mtime=int(mtime))
             self._log_file_op("utime", path, atime=int(atime), mtime=int(mtime))
             return 0

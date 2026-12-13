@@ -3548,7 +3548,9 @@ class ICloudSyncEngine:
         """Return iCloud's node for the file *entry* is to update or collides with, or None."""
         name = os.path.basename(entry["path"])
         namesake = None
-        for child in parent_node.get_children(force=True):
+        children = parent_node.get_children(force=True)
+        self._check_not_deleted(parent_node)
+        for child in children:
             if entry["remote_drivewsid"] and child.data["drivewsid"] == entry["remote_drivewsid"]:
                 return child
             if child.name == name:
@@ -3558,6 +3560,14 @@ class ICloudSyncEngine:
             if owner and owner["path"] != entry["path"]:
                 raise RuntimeError("its name is still taken on iCloud, by something that was moved or deleted here")
         return namesake
+
+    def _check_not_deleted(self, folder_node):
+        """Raise if a folder was deleted on iCloud, which still accepts files for it.
+
+        The next crawl finds that too, and has it created again for what is new in it.
+        """
+        if self._answer_says_gone(folder_node.data):
+            raise KeyError("its folder was deleted on iCloud")
 
     def _changed_elsewhere(self, entry, current):
         """Settle the upload of *entry* if iCloud has a version of it that wasn't seen yet.
@@ -3790,7 +3800,9 @@ class ICloudSyncEngine:
         parent = self._remote_node_for_path(parent_path)
         if parent is None:
             raise RuntimeError(f"Missing remote parent: {parent_path}")
-        for child in parent.get_children(force=True):
+        children = parent.get_children(force=True)
+        self._check_not_deleted(parent)
+        for child in children:
             if child.name == child_name:
                 return self._node_to_meta(
                     child,

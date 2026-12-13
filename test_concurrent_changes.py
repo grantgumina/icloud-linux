@@ -293,6 +293,16 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
         self.finish()
         self.assert_contents(b"/a", THEIRS)
 
+    def test_upload_before_a_check_finds_that_its_folder_was_deleted(self):
+        self.have("/x/", "/x/old")
+        self.write("/x/new", b"new")
+        self.assertEqual(self.fs.mkdir("/x/made", 0o755), 0)
+        self.write("/x/made/new", b"new too")
+        self.delete_on_icloud("/x")
+        self.assert_everywhere(
+            {"/a": b"/a", "/x": None, "/x/made": None, "/x/made/new": b"new too", "/x/new": b"new"}, passes=3
+        )
+
 
 class DownloadTests(ConcurrencyTestCase):
     """What happens to a file while it is being downloaded."""

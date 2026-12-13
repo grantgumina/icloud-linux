@@ -366,6 +366,10 @@ class NamedFileStream:
 
 
 class SyncState:
+    # Queries for what is in a folder compare substr(path, 1, length) with the
+    # folder's name. LIKE would treat "_" and "%" in names as wildcards, and
+    # ignore case.
+
     def __init__(self, db_path):
         self.db_path = db_path
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
@@ -538,8 +542,6 @@ class SyncState:
         """
         prefix = path.rstrip("/") + "/"
         with self.lock:
-            # substr() rather than LIKE, which would treat "_" and "%" in
-            # folder names as wildcards and ignore case.
             row = self.conn.execute(
                 """
                 SELECT 1 FROM entries
@@ -649,12 +651,15 @@ class SyncState:
         prefix = path.rstrip("/") + "/"
         with self.lock:
             self.conn.execute(
-                "DELETE FROM entries WHERE path = ? OR path LIKE ?",
-                (path, prefix + "%"),
+                "DELETE FROM entries WHERE path = ? OR substr(path, 1, ?) = ?",
+                (path, len(prefix), prefix),
             )
             self.conn.execute(
-                "DELETE FROM pending_ops WHERE path = ? OR path LIKE ? OR target_path = ? OR target_path LIKE ?",
-                (path, prefix + "%", path, prefix + "%"),
+                """
+                DELETE FROM pending_ops
+                WHERE ? IN (path, target_path) OR ? IN (substr(path, 1, ?), substr(target_path, 1, ?))
+                """,
+                (path, prefix, len(prefix), len(prefix)),
             )
             self.conn.commit()
 
@@ -710,7 +715,7 @@ class SyncState:
                         dirty = ?,
                         synced_path = CASE
                             WHEN ? = 1 AND synced_path = ? THEN ?
-                            WHEN ? = 1 AND synced_path LIKE ? THEN ? || substr(synced_path, ?)
+                            WHEN ? = 1 AND substr(synced_path, 1, ?) = ? THEN ? || substr(synced_path, ?)
                             ELSE synced_path
                         END
                     WHERE path = ?
@@ -723,7 +728,8 @@ class SyncState:
                         oldpath,
                         newpath,
                         int(update_synced),
-                        prefix + "%",
+                        len(prefix),
+                        prefix,
                         newpath.rstrip("/") + "/",
                         len(prefix) + 1,
                         current,
@@ -734,24 +740,26 @@ class SyncState:
                 UPDATE pending_ops
                 SET path = CASE
                     WHEN path = ? THEN ?
-                    WHEN path LIKE ? THEN ? || substr(path, ?)
+                    WHEN substr(path, 1, ?) = ? THEN ? || substr(path, ?)
                     ELSE path
                 END,
                 target_path = CASE
                     WHEN target_path = ? THEN ?
-                    WHEN target_path LIKE ? THEN ? || substr(target_path, ?)
+                    WHEN substr(target_path, 1, ?) = ? THEN ? || substr(target_path, ?)
                     ELSE target_path
                 END
                 """,
                 (
                     oldpath,
                     newpath,
-                    prefix + "%",
+                    len(prefix),
+                    prefix,
                     newpath.rstrip("/") + "/",
                     len(prefix) + 1,
                     oldpath,
                     newpath,
-                    prefix + "%",
+                    len(prefix),
+                    prefix,
                     newpath.rstrip("/") + "/",
                     len(prefix) + 1,
                 ),
@@ -774,9 +782,9 @@ class SyncState:
                         ELSE tombstone
                     END,
                     last_synced_at = ?
-                WHERE path = ? OR path LIKE ?
+                WHERE path = ? OR substr(path, 1, ?) = ?
                 """,
-                (path, path, int(time.time()), path, prefix + "%"),
+                (path, path, int(time.time()), path, len(prefix), prefix),
             )
             self.conn.commit()
 
@@ -930,10 +938,10 @@ class SyncState:
             rows = self.conn.execute(
                 """
                 SELECT * FROM entries
-                WHERE path = ? OR path LIKE ?
+                WHERE path = ? OR substr(path, 1, ?) = ?
                 ORDER BY LENGTH(path) ASC, path ASC
                 """,
-                (path, prefix + "%"),
+                (path, len(prefix), prefix),
             ).fetchall()
         return [self._decode_entry(dict(row)) for row in rows]
 

@@ -56,11 +56,11 @@ cur = db.cursor()
 rows = cur.execute("""
     SELECT path, remote_docwsid, remote_zone, size, mtime
     FROM   entries
-    WHERE  (path = ? OR path LIKE ?)
+    WHERE  (path = ? OR substr(path, 1, length(?)) = ?)
       AND  type='file' AND hydrated=0 AND tombstone=0
       AND  remote_docwsid IS NOT NULL
     ORDER  BY size ASC
-""", (TARGET, TARGET + "/%")).fetchall()
+""", (TARGET, TARGET + "/", TARGET + "/")).fetchall()
 
 total = len(rows)
 log.info("%d unhydrated files to download", total)

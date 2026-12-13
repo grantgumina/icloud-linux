@@ -61,6 +61,7 @@ def item(remote_id, name, kind="FILE", size=3, etag="etag-1"):
 class FolderTestCase(test_crawl_safety.EngineTestCase):
     def use_drive(self, folders):
         self.drive = self.api.drive = FakeDrive(folders)
+        self.engine.known_drive = None  # The engine keeps the last one it got.
         return self.drive
 
     def paths(self):
@@ -170,6 +171,39 @@ class BatchedCrawlTests(FolderTestCase):
         drive.fail = fail
         with self.assertRaises(driver.CrawlAborted):
             self.engine._crawl_remote_snapshot()
+
+
+class DriveObjectTests(FolderTestCase):
+    """Reading pyicloud's api.drive sends requests, so the engine must rarely do it."""
+
+    def setUp(self):
+        super().setUp()
+        self.reads = reads = []
+        drive = FakeDrive({ROOT: [item(f"d{n}", f"dir{n}", "FOLDER") for n in range(60)]})
+        drive.folders.update({f"d{n}": [item(f"f{n}", "a.txt"), item(f"g{n}", "b.txt")] for n in range(60)})
+
+        class Api:
+            @property
+            def drive(self):
+                reads.append(1)
+                return drive
+        self.engine.api = Api()
+        self.remote = drive
+
+    def test_crawl_and_folder_checks_read_it_once(self):
+        self.assertEqual(len(self.engine._crawl_remote_snapshot()), 180)
+        self.engine._refresh_folders(["/"])
+        self.engine._refresh_folders(["/dir1", "/dir2"])
+        self.assertEqual(len(self.reads), 1)
+
+    def test_renewed_after_a_while_and_when_the_session_was_refused(self):
+        self.assertIs(self.engine.drive, self.remote)
+        self.engine.drive_renew_at -= self.engine.DRIVE_RENEW_SECONDS
+        self.assertIs(self.engine.drive, self.remote)
+        self.assertEqual(len(self.reads), 2)
+        self.engine._note_api_error(driver.PyiCloudAPIResponseException("Missing X-APPLE-WEBAUTH-TOKEN cookie", 421), "test")
+        self.assertIs(self.engine.drive, self.remote)
+        self.assertEqual(len(self.reads), 3)
 
 
 class FolderRefreshTests(FolderTestCase):

@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import Mock
 
 import test_moves_and_deletes
+from driver import TRASH_PARENT_ID
 
 
 class PlaceholderTestCase(test_moves_and_deletes.CloudTestCase):
@@ -114,6 +115,112 @@ class TrashingTests(PlaceholderTestCase):
         self.assertEqual(self.fs.rename("/a", self.TRASH + "/files/a"), -errno.EIO)
         self.engine.ensure_local_file = download
         self.assert_everywhere({"/a": b"theirs, and longer"})
+
+
+class ChangedElsewhereTests(PlaceholderTestCase):
+    """A file that is renamed or touched here has no contents that could conflict with iCloud's."""
+
+    def test_renamed_here_and_changed_on_icloud(self):
+        self.have_placeholders("/a")
+        self.rename("/a", "/b")
+        self.change_on_icloud("/a")
+        applied = self.check()
+        self.assertEqual((applied["changed"], applied["conflicts"]), (1, 0))
+        self.assertEqual(self.fs.getattr("/b").st_size, 18)
+        self.assertEqual(self.read("/b"), b"theirs, and longer")
+        self.assert_everywhere({"/b": b"theirs, and longer"})
+
+    def test_renamed_here_and_on_icloud(self):
+        self.have_placeholders("/a")
+        self.rename("/a", "/b")
+        self.change_on_icloud("/a", name="c")
+        self.check()
+        self.assert_everywhere({"/b": b"theirs, and longer"})
+
+    def test_touched_here_and_renamed_on_icloud(self):
+        self.have_placeholders("/a")
+        self.fs.utime("/a", (1, 1))
+        self.change_on_icloud("/a", name="c")
+        self.check()
+        self.assert_everywhere({"/c": b"theirs, and longer"})
+        self.assertEqual(self.cloud.log, [])
+
+    def test_touched_in_a_renamed_folder_and_changed_on_icloud(self):
+        self.have_placeholders("/A/", "/A/x")
+        self.rename("/A", "/B")
+        self.fs.utime("/B/x", (1, 1))
+        self.change_on_icloud("/A/x")
+        self.check()
+        self.assertEqual(self.mirror.listdir("/B"), ["x"])
+        self.assert_everywhere({"/B": None, "/B/x": b"theirs, and longer"})
+
+    def test_changed_on_icloud_while_it_is_downloaded(self):
+        self.have_placeholders("/a")
+        self.rename("/a", "/b")
+        get_file, old = self.cloud.get_file, b"/a"
+
+        def change_first(remote_id, zone=None, **kwargs):
+            self.cloud.get_file = get_file
+            self.change_on_icloud("/a")
+            self.check()
+            return Mock(iter_content=lambda size: iter([old]))
+
+        self.cloud.get_file = change_first
+        self.engine.sync_dirty_entries()
+        self.engine.sync_dirty_entries()
+        self.crawl()
+        self.assertIn(b"theirs, and longer", self.cloud.tree().values())
+
+    def test_renamed_here_and_deleted_on_icloud(self):
+        self.have_placeholders("/a")
+        self.rename("/a", "/b")
+        self.cloud.items[self.cloud.find("/a")]["parent"] = TRASH_PARENT_ID
+        applied = self.check()
+        self.assertEqual((applied["removed"], applied["detached"]), (1, 0))
+        self.assert_everywhere({})
+        self.assertEqual(self.cloud.log, [])
+
+    def test_new_item_on_icloud_takes_the_new_name(self):
+        self.have_placeholders("/a", "/t")
+        self.rename("/a", "/b")
+        self.fs.utime("/t", (1, 1))
+        self.cloud.add("/b", b"other")
+        self.cloud.items[self.cloud.find("/t")]["parent"] = TRASH_PARENT_ID
+        self.cloud.add("/t", b"replaced")
+        self.check()
+        self.assertEqual(self.read("/b"), b"other")
+        for _ in range(2):
+            self.engine.sync_dirty_entries()
+            self.crawl()
+        self.assertEqual(self.cloud.tree(), self.local())
+        copy = next(path for path in self.cloud.tree() if path.startswith("/b.local-conflict-"))
+        self.assertEqual(self.cloud.tree(), {"/b": b"other", "/t": b"replaced", copy: b"/a"})
+        self.assertNotIn("upload", [what for what, path in self.cloud.log])
+
+    def test_folder_renamed_here_and_on_icloud(self):
+        self.have("/A/", "/A/here")
+        self.have_placeholders("/A/there", "/moved")
+        self.rename("/A", "/B")
+        self.rename("/moved", "/B/moved")
+        self.cloud.items[self.cloud.find("/A")]["name"] = "C"
+        self.check()
+        for _ in range(2):
+            self.engine.sync_dirty_entries()
+            self.crawl()
+        self.assertEqual(self.cloud.tree(), self.local())
+        copy = next(path for path in self.cloud.tree() if path.startswith("/B.local-conflict-"))
+        self.assertEqual(self.cloud.tree(), {
+            copy: None, copy + "/here": b"/A/here", copy + "/moved": b"/moved",
+            "/C": None, "/C/here": b"/A/here", "/C/there": b"/A/there",
+        })
+
+    def test_moved_out_of_a_deleted_folder_and_changed_on_icloud(self):
+        self.have_placeholders("/A/", "/A/x")
+        self.rename("/A/x", "/x")
+        self.remove("/A")
+        self.change_on_icloud("/A/x")
+        self.check()
+        self.assert_everywhere({"/x": b"theirs, and longer"})
 
 
 if __name__ == "__main__":

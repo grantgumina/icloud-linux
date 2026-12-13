@@ -885,6 +885,11 @@ class SyncState:
             )
 
     def detach_subtree_as_conflict(self, oldpath, newpath):
+        """Move *oldpath*, and what is in it, to *newpath* as new items.
+
+        A file that isn't downloaded can't be uploaded as a new one, so it
+        stays the iCloud item it is and is only moved.
+        """
         entries = self._fetch_subtree(oldpath)
         if not entries:
             return
@@ -895,6 +900,12 @@ class SyncState:
                 suffix = "" if current == oldpath else current[len(prefix) :]
                 updated = newpath if not suffix else newpath.rstrip("/") + "/" + suffix
                 updated_parent = os.path.dirname(updated) or "/"
+                if is_placeholder(entry):
+                    self.conn.execute(
+                        "UPDATE entries SET path = ?, parent_path = ?, dirty = 1 WHERE path = ?",
+                        (updated, updated_parent, current),
+                    )
+                    continue
                 self.conn.execute(
                     """
                     UPDATE entries
@@ -2225,11 +2236,14 @@ class ICloudSyncEngine:
             if meta.get("listed_at"):
                 self._note_listed(meta["remote_drivewsid"], meta["listed_at"])
             if existing and existing["dirty"] and self._entry_conflicts(existing, meta):
+                if is_placeholder(existing):
+                    if self._refresh_moved_placeholder(existing, meta):
+                        self._count_applied(applied, "changed", meta["path"])
+                    continue
                 # What is in a folder that was deleted here doesn't come back.
                 unwanted = self._stale_listing_reason(meta, None, skipped_dirs, crawl_started_at)
                 if not existing["tombstone"]:
-                    self._resolve_conflict(existing)
-                    applied["conflicts"] += 1
+                    applied["conflicts"] += self._resolve_conflict(existing)
                 elif not unwanted:
                     self.state.remove_entry(existing["path"])
                 if unwanted:
@@ -2241,8 +2255,7 @@ class ICloudSyncEngine:
                 if path_entry and path_entry["tombstone"]:
                     self.state.set_aside_deletes(meta["path"])
                 elif path_entry and path_entry["dirty"]:
-                    self._resolve_conflict(path_entry)
-                    applied["conflicts"] += 1
+                    applied["conflicts"] += self._resolve_conflict(path_entry)
                 self._materialize_remote_entry(meta)
                 self._count_applied(applied, "added", meta["path"])
                 continue
@@ -2281,6 +2294,12 @@ class ICloudSyncEngine:
                     self.logger.info("Deleted both locally and remotely: %s", entry["path"])
                     self.state.finish_delete(entry, with_contents=False)
                     continue
+                if is_placeholder(entry):
+                    if self._is_syncing(entry["path"]):
+                        continue
+                    if self._forget_placeholder(entry):
+                        self._count_applied(applied, "removed", entry["path"])
+                        continue
                 self.logger.warning("Remote deleted dirty path %s; keeping local copy for upload", entry["path"])
                 self.state.clear_remote_identity(entry["path"])
                 applied["detached"] += 1
@@ -2448,7 +2467,53 @@ class ICloudSyncEngine:
         self.logger.warning("Removing %s, which was never downloaded: there are no contents to keep", entry["path"])
         return True
 
+    def _refresh_moved_placeholder(self, entry, meta):
+        """Bring a file that was renamed or touched here but never downloaded up to date with *meta*.
+
+        It has no contents that could conflict with those on iCloud. A name or
+        folder that it got here is still to be sent.
+        """
+        path = entry["path"]
+        lock = self._path_lock(path)
+        if not lock.acquire(blocking=False):
+            return False  # Being downloaded: the next listing settles it.
+        try:
+            with self.state.lock:
+                entry = self.state.get_entry(path)
+                if not entry or not is_placeholder(entry) or entry["remote_drivewsid"] != meta["remote_drivewsid"]:
+                    return False
+                if entry["synced_path"] == meta["path"] or not self.state.is_in_place(path, entry["synced_path"]):
+                    self.mirror.materialize_placeholder(path, meta["size"], meta["mtime"])
+                    self.state.upsert_entry(
+                        {
+                            **entry,
+                            **meta,
+                            "path": path,
+                            "parent_path": entry["parent_path"],
+                            "synced_path": meta["path"],
+                            "hydrated": meta["size"] == 0,
+                            "local_sha256": None,
+                        }
+                    )
+                    return True
+                # Only touched here, and moved on iCloud: it is moved here too.
+                entry["dirty"] = 0
+                self.state.upsert_entry(entry)
+        finally:
+            lock.release()
+        return self._refresh_clean_entry(entry, meta)
+
     def _resolve_conflict(self, entry):
+        """Keep the local version of *entry*, with what is in it, under another name.
+
+        Returns False if there is none, because it was never downloaded.
+        """
+        for child in filter(is_placeholder, self.state._fetch_subtree(entry["path"])):
+            # One that was moved here is still wanted here, and stays the same iCloud item.
+            if not child["remote_drivewsid"] or self.state.is_in_place(child["path"], child["synced_path"]):
+                self._forget_placeholder(child)
+        if not self.state.get_entry(entry["path"]):
+            return False
         if self.conflict_mode != "copy":
             self.logger.warning("Unsupported conflict mode %s; falling back to copy", self.conflict_mode)
         conflict_path = self._conflict_path(entry["path"])
@@ -2459,6 +2524,7 @@ class ICloudSyncEngine:
         subtree = self.state._fetch_subtree(conflict_path)
         for child in subtree:
             self.state.queue_op("conflict-copy", child["path"])
+        return True
 
     def _schedule_all_unhydrated(self):
         paths = self.state.list_unhydrated_paths()

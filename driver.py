@@ -314,6 +314,11 @@ def is_placeholder(entry):
     return entry["type"] == "file" and not entry["hydrated"] and not entry["tombstone"]
 
 
+def contents_version(etag):
+    """Return the part of an etag that changes with the contents, and not with the name or folder."""
+    return (etag or "").split("::")[-1]
+
+
 def short_error(exc, limit=200):
     """Return a one-line description of *exc*, at most *limit* characters."""
     text = " ".join(str(exc).split()) or type(exc).__name__
@@ -1093,8 +1098,8 @@ class SyncState:
         return entry
 
 
-# write_atomic_bytes() and write_atomic_chunks() write to a temporary file in
-# <cache_dir>/tmp and then move it into the mirror. A process killed in
+# write_atomic_bytes() and write_temporary() write to a temporary file in
+# <cache_dir>/tmp, which is then moved into the mirror. A process killed in
 # between leaves the file behind, and LocalMirror removes those at startup.
 # Older versions used mkstemp()'s default names. cache_dir is configurable,
 # so other files in tmp/ are left alone.
@@ -1173,21 +1178,24 @@ class LocalMirror:
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
 
-    def write_atomic_chunks(self, path, chunks, mtime=None):
-        self.ensure_parent(path)
-        local = self.local_path(path)
+    def write_temporary(self, chunks):
+        """Write *chunks* to a temporary file and return its real path, for install()."""
         fd, tmp_path = tempfile.mkstemp(dir=self.tmp_dir, prefix=PARTIAL_FILE_PREFIX)
         try:
             with os.fdopen(fd, "wb") as handle:
                 for chunk in chunks:
                     if chunk:
                         handle.write(chunk)
-            os.replace(tmp_path, local)
-            if mtime is not None:
-                os.utime(local, (mtime, mtime))
-        finally:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
+        except BaseException:
+            os.unlink(tmp_path)
+            raise
+        return tmp_path
+
+    def install(self, tmp_path, path, mtime):
+        """Put a file from write_temporary() at *path*."""
+        os.utime(tmp_path, (mtime, mtime))
+        self.ensure_parent(path)
+        os.replace(tmp_path, self.local_path(path))
 
     def read(self, path, size, offset):
         local = self.local_path(path)
@@ -1658,66 +1666,85 @@ class ICloudSyncEngine:
     def _is_directory_type(self, node_type):
         return (node_type or "").lower() in DIRECTORY_NODE_TYPES
 
+    def _needs_download(self, entry):
+        return bool(
+            entry
+            and entry["type"] == "file"
+            and not entry["tombstone"]
+            and not (entry["hydrated"] and self.mirror.exists(entry["path"]))
+        )
+
     def ensure_local_file(self, path):
         """Download the file at *path* if only a placeholder is here; raise if that can't be done."""
-        entry = self.state.get_entry(path)
-        if not entry or entry["type"] != "file" or entry["tombstone"]:
-            return
-        if entry["hydrated"] and self.mirror.exists(path):
+        if not self._needs_download(self.state.get_entry(path)):
             return
         if not self._path_allowed(path):
             raise PermissionError(errno.EACCES, "Not downloaded, as it is outside what is synced", path)
 
-        lock = self._path_lock(path)
-        with lock:
-            entry = self.state.get_entry(path)
-            if not entry or entry["type"] != "file" or entry["tombstone"]:
-                return
-            if entry["hydrated"] and self.mirror.exists(path):
-                return
-            if not entry["remote_drivewsid"]:
-                raise RuntimeError("neither iCloud nor this computer has its contents")
+        with self._path_lock(path):
+            # Once is enough unless the file changes on iCloud meanwhile.
+            for _ in range(3):
+                entry = self.state.get_entry(path)
+                if not self._needs_download(entry):
+                    return
+                if not entry["remote_drivewsid"]:
+                    raise RuntimeError("neither iCloud nor this computer has its contents")
+                self._download(entry)
+            if self._needs_download(self.state.get_entry(path)):
+                raise RuntimeError("it keeps changing on iCloud while it is downloaded")
 
-            self._log_sync(
-                "hydrate-start",
-                level=logging.INFO,
-                path=path,
-                drivewsid=entry.get("remote_drivewsid"),
-                size=entry.get("size"),
+    def _download(self, entry):
+        """Download the file *entry*, and keep that unless it was deleted, replaced or changed meanwhile."""
+        path = entry["path"]
+        self._log_sync(
+            "hydrate-start",
+            level=logging.INFO,
+            path=path,
+            drivewsid=entry.get("remote_drivewsid"),
+            size=entry.get("size"),
+        )
+        self.logger.debug("Hydrating %s", path)
+        with self.download_semaphore:
+            self.logger.debug(
+                "Hydrating file path=%s drivewsid=%s docwsid=%s zone=%s size=%s",
+                path,
+                entry.get("remote_drivewsid"),
+                entry.get("remote_docwsid"),
+                entry.get("remote_zone"),
+                entry.get("size"),
             )
-            self.logger.debug("Hydrating %s", path)
-            with self.download_semaphore:
-                self.logger.debug(
-                    "Hydrating file path=%s drivewsid=%s docwsid=%s zone=%s size=%s",
-                    path,
-                    entry.get("remote_drivewsid"),
-                    entry.get("remote_docwsid"),
-                    entry.get("remote_zone"),
-                    entry.get("size"),
-                )
-                request_started = time.monotonic()
-                node = self._node_from_entry(entry)
-                with closing(node.open(stream=True)) as response:
-                    # pyicloud reads the body itself for application/json responses
-                    # (to look for Apple error payloads), which drains response.raw.
-                    # iter_content() replays already-read content and decodes gzip.
-                    self.mirror.write_atomic_chunks(
-                        path, response.iter_content(IO_CHUNK_SIZE), entry["mtime"]
-                    )
-            stats = self.mirror.stat_local(path)
-            expected_size = entry.get("size")
-            if expected_size is not None and stats.st_size != expected_size:
-                self.logger.warning(
-                    "Hydrated %s with %s bytes, remote reports %s",
-                    path,
-                    stats.st_size,
-                    expected_size,
-                )
-                self.odd_sizes[entry["remote_drivewsid"]] = (entry["remote_etag"], expected_size)
-            checksum = self.mirror.file_sha256(path)
-            self.state.mark_hydrated(path, checksum, stats.st_size, int(stats.st_mtime))
+            request_started = time.monotonic()
+            node = self._node_from_entry(entry)
+            with closing(node.open(stream=True)) as response:
+                # pyicloud reads the body itself for application/json responses
+                # (to look for Apple error payloads), which drains response.raw.
+                # iter_content() replays already-read content and decodes gzip.
+                tmp_path = self.mirror.write_temporary(response.iter_content(IO_CHUNK_SIZE))
+        try:
+            size = os.path.getsize(tmp_path)
+            checksum = sha256_file(tmp_path)
             self._note_api_ok(request_started)
-            self._log_sync("hydrate-complete", level=logging.INFO, path=path, source="remote", size=stats.st_size)
+            with self.state.lock:
+                current = self.state.get_entry(path)
+                if not current or current["remote_drivewsid"] != entry["remote_drivewsid"]:
+                    # It, or a folder it is in, may have been renamed.
+                    current = self.state.get_entry_by_remote_id(entry["remote_drivewsid"])
+                if not self._needs_download(current) or (
+                    contents_version(current["remote_etag"]) != contents_version(entry["remote_etag"])
+                ):
+                    self._log_sync("hydrate-outdated", level=logging.INFO, path=path)
+                    return
+                path = current["path"]
+                self.mirror.install(tmp_path, path, current["mtime"])
+                self.state.mark_hydrated(path, checksum, size)
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        expected_size = current["size"]
+        if size != expected_size:
+            self.logger.warning("Hydrated %s with %s bytes, remote reports %s", path, size, expected_size)
+            self.odd_sizes[current["remote_drivewsid"]] = (current["remote_etag"], expected_size)
+        self._log_sync("hydrate-complete", level=logging.INFO, path=path, source="remote", size=size)
 
     def revalidate_file(self, path):
         """Re-check one hydrated file against iCloud before it is served.
@@ -1775,9 +1802,9 @@ class ICloudSyncEngine:
             return False
         self._note_api_ok(request_started)
 
-        with self._path_lock(path):
+        with self.state.lock:
             fresh = self.state.get_entry(path)
-            if not fresh or fresh["dirty"] or fresh["tombstone"]:
+            if not fresh or fresh["dirty"] or not fresh["hydrated"] or not self.mirror.exists(path):
                 return False
             if meta["type"] != "file":
                 return False
@@ -1785,6 +1812,8 @@ class ICloudSyncEngine:
             # new document and swap it into place, so iCloud reports a new item
             # id at the same path. Treat that as a content change.
             replaced = fresh["remote_drivewsid"] != meta["remote_drivewsid"]
+            if replaced and self.state.get_entry_by_remote_id(meta["remote_drivewsid"]):
+                return False  # Another file here was renamed to this name: the next listing moves it.
             if replaced:
                 self._log_sync(
                     "revalidate-replaced",
@@ -1809,6 +1838,7 @@ class ICloudSyncEngine:
                 new_etag=meta["remote_etag"],
             )
             self._note_listed(meta["remote_drivewsid"], listed_at)
+            old_version = self._file_version(path)
             # Point the entry at the new remote version but leave the old bytes
             # on disk; ensure_local_file replaces them atomically on success.
             self.state.upsert_entry(
@@ -1829,9 +1859,15 @@ class ICloudSyncEngine:
         try:
             self.ensure_local_file(path)
         except Exception as exc:
-            with self._path_lock(path):
+            with self.state.lock:
                 current = self.state.get_entry(path)
-                if current and not current["dirty"] and not current["hydrated"]:
+                if (
+                    current
+                    and not current["dirty"]
+                    and not current["hydrated"]
+                    and self.mirror.exists(path)
+                    and self._file_version(path) == old_version
+                ):
                     # Roll back so the previous local copy keeps being served.
                     self.state.upsert_entry(dict(fresh))
             self._log_sync("revalidate-download-failed", level=logging.WARNING, path=path, error=str(exc) or type(exc).__name__)

@@ -2222,6 +2222,21 @@ class ICloudSyncEngine:
         def synced_since(entry):
             return (entry.get("last_synced_at") or 0) >= crawl_started_at
 
+        if existing is None or (existing["path"] != meta["path"] and not existing["dirty"]):
+            # It is about to be put at that path.
+            parent = os.path.dirname(meta["path"])
+            if parent != "/" and not self.state.get_entry(parent):
+                return "parent-moved"
+            if existing and meta["path"].startswith(existing["path"] + "/"):
+                # The folder that it is in now is still inside it here, and has to move out first.
+                return "parent-moved"
+            occupant = self.state.get_entry(meta["path"])
+            if occupant and occupant["remote_drivewsid"] and (
+                self.listed_at.get(occupant["remote_drivewsid"], 0) > listed_at
+                or (not occupant["dirty"] and synced_since(occupant))
+            ):
+                return "path-synced"
+
         def in_skipped_dir():
             parent = os.path.dirname(meta["path"])
             while parent != "/" and parent not in skipped_dirs:
@@ -2252,9 +2267,6 @@ class ICloudSyncEngine:
                 # Deleted here, and that delete has yet to be sent.
                 return "parent-deleted-here"
             parent = os.path.dirname(parent)
-        path_entry = self.state.get_entry(meta["path"])
-        if path_entry and not path_entry["dirty"] and path_entry["remote_drivewsid"] and synced_since(path_entry):
-            return "path-synced"
         return None
 
     def _apply_remote_snapshot(self, snapshot, crawl_started_at=None, crawl=None):
@@ -2295,7 +2307,7 @@ class ICloudSyncEngine:
                 continue
             # Programs change files between two items, but not during one.
             with self.state.lock:
-                self._apply_item(meta, skipped_dirs, crawl_started_at, applied)
+                self._apply_item(meta, snapshot, skipped_dirs, crawl_started_at, applied)
         return applied
 
     def _is_unchanged_file(self, meta):
@@ -2308,7 +2320,7 @@ class ICloudSyncEngine:
             and not self._remote_file_changed(entry, meta)
         )
 
-    def _apply_item(self, meta, skipped_dirs, crawl_started_at, applied):
+    def _apply_item(self, meta, snapshot, skipped_dirs, crawl_started_at, applied):
         """Add or update the entry of one item. The caller holds state.lock."""
         is_folder = self._is_directory_type(meta["type"])
         existing = self.state.get_entry_by_remote_id(meta["remote_drivewsid"])
@@ -2336,6 +2348,8 @@ class ICloudSyncEngine:
                     return
                 # Only touched here, and moved on iCloud: it is moved here too.
                 existing["dirty"] = 0
+                if self._stale_listing_reason(meta, existing, skipped_dirs, crawl_started_at):
+                    return
                 self.state.upsert_entry(existing)
             else:
                 # What is in a folder that was deleted here doesn't come back.
@@ -2351,16 +2365,59 @@ class ICloudSyncEngine:
         if existing and existing["dirty"]:
             return
 
-        if existing is None:
-            path_entry = self.state.get_entry(meta["path"])
-            if path_entry and path_entry["tombstone"]:
+        if existing is None or existing["path"] != meta["path"]:
+            occupant = self.state.get_entry(meta["path"])
+            if occupant and occupant["tombstone"]:
                 self.state.set_aside_deletes(meta["path"])
-            elif path_entry and path_entry["dirty"]:
-                applied["conflicts"] += self._resolve_conflict(path_entry)
+            elif occupant:
+                applied["conflicts"] += self._make_way(occupant, meta, snapshot)
+                if existing:
+                    # It may have been in there.
+                    existing = self.state.get_entry_by_remote_id(meta["remote_drivewsid"])
+                    if existing and existing["dirty"]:
+                        return
+
+        if existing is None:
             self._materialize_remote_entry(meta)
             self._count_applied(applied, "added", meta["path"])
         elif self._refresh_clean_entry(existing, meta):
             self._count_applied(applied, "changed", meta["path"])
+
+    def _make_way(self, occupant, meta, snapshot):
+        """Free the path of *occupant* for *meta*, another item that iCloud has there now.
+
+        Returns whether that made a conflict copy. The caller holds state.lock.
+        """
+        path = occupant["path"]
+        if occupant["dirty"]:
+            return self._resolve_conflict(occupant)
+        if self._is_directory_type(occupant["type"]):
+            moved = snapshot.get(occupant["remote_drivewsid"], meta)["path"] != path
+            is_new = self.state.get_entry_by_remote_id(meta["remote_drivewsid"]) is None
+            if is_new and not moved and self._is_directory_type(meta["type"]):
+                return False  # Deleted and created again: the new folder takes over what is in it.
+            # It gets another name until its own listing moves it on, or until
+            # it is known to be deleted. What is new in it is kept like that.
+            aside = self._conflict_path(path)
+            self._log_sync("remote-rename", path=path, target_path=aside, entry_type=occupant["type"])
+            self._rename_like_icloud(path, aside)
+            return False
+        # A file without changes: if iCloud still has it elsewhere, it is added there.
+        self.state.remove_entry(path)
+        self.mirror.remove_tree(path)
+        return False
+
+    def _rename_like_icloud(self, oldpath, newpath):
+        with self.state.lock:
+            exists = self.mirror.exists(oldpath)
+            if exists:
+                self.mirror.rename_path(oldpath, newpath)
+            try:
+                self.state.rename_tree(oldpath, newpath, root_dirty=False, update_synced=True)
+            except Exception:
+                if exists:
+                    self.mirror.rename_path(newpath, oldpath)
+                raise
 
     def _apply_crawl_deletions(self, remote_ids, applied, crawl_started_at, crawl):
         """Remove what a complete crawl did not find. The caller holds apply_lock."""
@@ -2490,16 +2547,14 @@ class ICloudSyncEngine:
     def _refresh_clean_entry(self, entry, meta):
         """Bring a clean entry up to date with *meta*; return True if it was renamed or changed.
 
-        The caller holds state.lock.
+        The caller holds state.lock and has made way for a new name.
         """
         oldpath = entry["path"]
         newpath = meta["path"]
         renamed = oldpath != newpath
         if renamed:
             self._log_sync("remote-rename", path=oldpath, target_path=newpath, entry_type=meta["type"])
-            if self.mirror.exists(oldpath):
-                self.mirror.rename_path(oldpath, newpath)
-            self.state.rename_tree(oldpath, newpath, root_dirty=False, update_synced=True)
+            self._rename_like_icloud(oldpath, newpath)
             entry = self.state.get_entry(newpath)
 
         if self._is_directory_type(meta["type"]):
@@ -3871,11 +3926,12 @@ class ICloudSyncEngine:
         dirname = os.path.dirname(path) or "/"
         basename = os.path.basename(path)
         stamp = datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S")
-        return (
-            "/" + f"{basename}.local-conflict-{stamp}"
-            if dirname == "/"
-            else dirname.rstrip("/") + "/" + f"{basename}.local-conflict-{stamp}"
-        )
+        base = path = dirname.rstrip("/") + "/" + f"{basename}.local-conflict-{stamp}"
+        number = 1
+        while self.state.get_entry(path) or self.mirror.exists(path):
+            number += 1
+            path = f"{base}-{number}"
+        return path
 
     def _path_allowed(self, path):
         """Return True when a path may be hydrated or synchronized."""

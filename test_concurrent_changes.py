@@ -395,5 +395,170 @@ class DownloadTests(ConcurrencyTestCase):
         self.assertEqual(self.read("/A/x"), b"newest")
 
 
+class NameInUseTests(ConcurrencyTestCase):
+    """Something gets a name on iCloud that something else still has here."""
+
+    def rename_on_icloud(self, **names):
+        """Give items, each by its path with "_" for "/", another name in the same folder, all at once."""
+        found = {self.cloud.find("/" + path.replace("_", "/")): name for path, name in names.items()}
+        for remote_id, name in found.items():
+            self.cloud.items[remote_id]["name"] = name
+            self.cloud.items[remote_id]["structure"] += 1
+
+    def each_check(self):
+        """Yield a crawl and a check of the opened folder, starting anew for each."""
+        for check in (self.check, lambda: self.engine._refresh_folders(["/"])):
+            yield check
+            for path in list(self.local()):
+                if self.mirror.exists(path):
+                    self.remove(path)
+            self.assert_everywhere({})
+
+    def test_file_with_changes_here(self):
+        for check in self.each_check():
+            self.have("/a", "/b", "/z")
+            self.write("/b", b"mine")
+            self.delete_on_icloud("/b")
+            self.delete_on_icloud("/z")
+            self.rename_on_icloud(a="b")
+            check()
+            self.assertEqual(len(self.mirror.listdir("/")), 3, "the trash, b and a conflict copy")
+            self.assert_contents(b"/a", b"mine")
+            self.assertEqual(self.cloud.tree()["/b"], b"/a")
+
+    def test_files_that_move_up(self):
+        for check in self.each_check():
+            self.have("/a", "/b", "/c", "/d")
+            self.write("/b", b"mine")
+            self.delete_on_icloud("/d")
+            self.rename_on_icloud(a="b", b="c", c="d")
+            check()
+            self.assert_contents(b"/a", b"/b", b"/c", b"mine")
+            self.assertEqual({path: self.cloud.tree()[path] for path in ("/b", "/c", "/d")}, {
+                "/b": b"/a", "/c": b"/b", "/d": b"/c",
+            })
+
+    def test_swapped_files(self):
+        for check in self.each_check():
+            self.have("/a", "/b")
+            self.cloud.log.clear()
+            self.rename_on_icloud(a="b", b="a")
+            check()
+            self.assert_everywhere({"/a": b"/b", "/b": b"/a"})
+            self.assertEqual(self.cloud.log, [])
+
+    def test_swapped_folders(self):
+        for check in self.each_check():
+            self.have("/A/", "/A/x", "/B/", "/B/y", "/B/sub/", "/B/sub/z")
+            self.write("/A/x", b"edited")
+            self.write("/B/new", b"new")
+            self.rename_on_icloud(A="B", B="A")
+            check()
+            self.assertEqual(sorted(self.mirror.listdir("/")), [self.TRASH[1:], "A", "B"])
+            self.assert_everywhere({
+                "/A": None, "/A/new": b"new", "/A/sub": None, "/A/sub/z": b"/B/sub/z", "/A/y": b"/B/y",
+                "/B": None, "/B/x": b"edited",
+            })
+
+    def test_folder_moved_out_takes_the_name_of_the_one_it_was_in(self):
+        for check in self.each_check():
+            self.have("/A/", "/A/A/", "/A/A/x")
+            self.write("/A/new", b"new")
+            outer, inner = self.cloud.find("/A"), self.cloud.find("/A/A")
+            self.cloud.items[inner]["parent"] = self.cloud.items[outer]["parent"]
+            self.cloud.items[outer]["parent"] = TRASH_PARENT_ID
+            check()
+            self.assert_contents(b"/A/A/x", b"new")
+            self.assertEqual(self.cloud.tree()["/A/x"], b"/A/A/x")
+
+    def test_folder_moved_into_one_that_was_in_it(self):
+        self.have("/A/", "/A/x", "/A/B/", "/A/B/y")
+        outer, inner = self.cloud.find("/A"), self.cloud.find("/A/B")
+        self.cloud.items[inner]["parent"] = self.cloud.items[outer]["parent"]
+        self.cloud.items[outer]["parent"] = inner
+        self.engine._refresh_folders(["/A/B"])
+        self.assertEqual(self.read("/A/B/y"), b"/A/B/y")
+        self.check()
+        self.assert_everywhere({"/B": None, "/B/A": None, "/B/A/x": b"/A/x", "/B/y": b"/A/B/y"})
+
+    def replace_folder_by_file(self):
+        self.have("/x/", "/x/n", "/x/clean")
+        self.delete_on_icloud("/x")
+        self.cloud.add("/x", b"a file now")
+
+    def test_folder_with_changes_replaced_by_a_file(self):
+        for check in self.each_check():
+            self.replace_folder_by_file()
+            self.write("/x/n", b"mine")
+            check()
+            self.assert_contents(b"a file now", b"mine")
+            self.assertEqual(self.cloud.tree()["/x"], b"a file now")
+
+    def test_folder_without_changes_replaced_by_a_file(self):
+        for check in self.each_check():
+            self.replace_folder_by_file()
+            check()
+            self.assert_everywhere({"/x": b"a file now"})
+
+    def test_folder_with_changes_replaced_by_a_renamed_file(self):
+        for check in self.each_check():
+            self.have("/x/", "/x/n", "/f")
+            self.write("/x/n", b"mine")
+            self.delete_on_icloud("/x")
+            self.rename_on_icloud(f="x")
+            check()
+            self.assert_contents(b"/f", b"mine")
+
+    def test_folder_deleted_and_created_again_keeps_what_is_new_here(self):
+        for check in self.each_check():
+            self.have("/x/", "/x/old")
+            self.write("/x/new", b"new")
+            self.delete_on_icloud("/x")
+            self.cloud.add("/x")
+            self.cloud.add("/x/theirs", b"theirs")
+            check()
+            self.assert_everywhere({"/x": None, "/x/new": b"new", "/x/theirs": b"theirs"}, passes=3)
+
+    def test_crawl_that_could_not_list_everything(self):
+        self.have("/x/", "/x/n", "/x/clean")
+        self.write("/x/n", b"mine")
+        self.delete_on_icloud("/x")
+        self.cloud.add("/x", b"a file now")
+        snapshot = self.engine._crawl_remote_snapshot()
+        self.engine._apply_remote_snapshot(snapshot, crawl={"complete": False})
+        self.assert_contents(b"a file now", b"mine")
+
+    def test_two_conflict_copies_within_a_second(self):
+        first = self.engine._conflict_path("/a")
+        self.mirror.write(first, b"copy", 0)
+        self.assertNotEqual(self.engine._conflict_path("/a"), first)
+
+    def test_folder_renamed_here_while_a_check_adds_to_it(self):
+        self.have("/A/", "/A/a")
+        self.cloud.add("/A/b", b"b")
+        self.cloud.add("/A/c", b"c")
+        materialize = self.engine._materialize_remote_entry
+
+        def rename_after(meta):
+            materialize(meta)
+            if meta["path"] == "/A/b":
+                self.rename("/A", "/B")
+
+        self.engine._materialize_remote_entry = rename_after
+        self.engine._refresh_folders(["/A"])
+        self.assertFalse(self.mirror.exists("/A"))
+        self.assert_everywhere({"/B": None, "/B/a": b"/A/a", "/B/b": b"b", "/B/c": b"c"})
+
+    def test_folder_renamed_here_before_a_touched_file_is_moved_like_on_icloud(self):
+        self.have_placeholders("/A/", "/A/x")
+        self.assertEqual(self.fs.utime("/A/x", (5, 5)), 0)
+        self.rename_on_icloud(A_x="y")
+        self.meanwhile(self.engine, "_node_to_meta", lambda: self.rename("/A", "/B"))
+        self.engine._refresh_folders(["/A"])
+        self.finish()
+        self.assertEqual(sorted(self.local()), ["/B", "/B/x"])
+        self.settle()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -499,5 +499,93 @@ class KeptDeletesTests(CloudTestCase):
         self.assert_everywhere({"/A": None, "/A/y": b"/A/y"})
 
 
+class MovedFolderTests(CloudTestCase):
+    """What was moved into or out of a folder that is itself renamed or moved."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/A/", "/A/x", "/A/sub/", "/A/sub/z", "/P/", "/P/y")
+
+    def test_moved_into_a_renamed_folder(self):
+        self.rename("/P", "/Q")
+        self.rename("/A/x", "/Q/x")
+        self.rename("/A/sub", "/Q/sub")
+        self.assert_everywhere({
+            "/A": None, "/Q": None, "/Q/sub": None, "/Q/sub/z": b"/A/sub/z", "/Q/x": b"/A/x", "/Q/y": b"/P/y",
+        })
+        self.assertNotIn("upload", [what for what, path in self.cloud.log])
+
+    def test_moved_into_a_renamed_folder_and_checked_before_the_rest_is_sent(self):
+        self.rename("/P", "/Q")
+        self.rename("/A/sub", "/Q/sub")
+        self.cloud.refuse.add(("move", "/A/sub"))
+        self.engine.sync_dirty_entries()
+        self.crawl()
+        self.assertTrue(self.mirror.exists("/Q/sub/z"))
+        self.cloud.refuse.clear()
+        self.assert_everywhere({
+            "/A": None, "/A/x": b"/A/x", "/Q": None, "/Q/sub": None, "/Q/sub/z": b"/A/sub/z", "/Q/y": b"/P/y",
+        })
+
+    def test_renamed_inside_a_renamed_folder(self):
+        self.rename("/A", "/B")
+        self.rename("/B/sub", "/B/sub2")
+        self.rename("/B/sub2/z", "/B/z2")
+        self.assert_everywhere({
+            "/B": None, "/B/sub2": None, "/B/x": b"/A/x", "/B/z2": b"/A/sub/z", "/P": None, "/P/y": b"/P/y",
+        })
+        self.assertNotIn(("move", "/B/sub"), self.cloud.log)
+
+    def test_moved_out_of_a_folder_that_was_renamed_on_icloud(self):
+        self.rename("/A/x", "/x")
+        self.remove("/A/sub/z")
+        self.cloud.refuse.update({("move", "/A/x"), ("trash", "/A/sub/z")})
+        self.engine.sync_dirty_entries()
+        self.cloud.refuse.clear()
+        self.cloud.items[self.cloud.find("/A")]["name"] = "B"
+        self.crawl()
+        self.assert_everywhere({"/B": None, "/B/sub": None, "/P": None, "/P/y": b"/P/y", "/x": b"/A/x"})
+
+    def test_moved_back_to_a_new_folder_with_the_old_name(self):
+        self.rename("/A", "/B")
+        self.fs.mkdir("/A", 0o755)
+        self.rename("/B/x", "/A/x")
+        self.rename("/B/sub", "/A/sub")
+        self.assert_everywhere({
+            "/A": None, "/A/sub": None, "/A/sub/z": b"/A/sub/z", "/A/x": b"/A/x", "/B": None, "/P": None, "/P/y": b"/P/y",
+        })
+
+    def test_deleted_or_renamed_again_while_its_rename_is_sent(self):
+        send = self.cloud.rename_items
+        for again in (lambda: self.remove("/Q"), lambda: self.rename("/Q", "/A/R")):
+            self.rename("/P", "/Q")
+
+            def rename_items(*args):
+                self.cloud.rename_items = send
+                again()
+                return send(*args)
+
+            self.cloud.rename_items = rename_items
+            self.engine.sync_dirty_entries()
+            if self.mirror.exists("/A/R"):
+                self.assert_everywhere({
+                    "/A": None, "/A/R": None, "/A/R/y": b"/P/y", "/A/sub": None, "/A/sub/z": b"/A/sub/z", "/A/x": b"/A/x",
+                })
+            else:
+                self.assert_everywhere({"/A": None, "/A/sub": None, "/A/sub/z": b"/A/sub/z", "/A/x": b"/A/x"})
+                self.have("/P/", "/P/y")
+
+    def test_move_whose_upload_fails_is_not_sent_again(self):
+        self.rename("/A/x", "/P/x2")
+        self.engine._upload_new_version = Mock(side_effect=RuntimeError("500"))
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.crawl()["conflicts"], 0)
+        self.engine._upload_new_version = self.cloud.update_file
+        self.assert_everywhere({
+            "/A": None, "/A/sub": None, "/A/sub/z": b"/A/sub/z", "/P": None, "/P/x2": b"/A/x", "/P/y": b"/P/y",
+        })
+        self.assertEqual([what for what, path in self.cloud.log if what != "update"], ["move", "rename"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -756,26 +756,13 @@ class SyncState:
                     UPDATE entries
                     SET path = ?,
                         parent_path = ?,
-                        dirty = ?,
-                        synced_path = CASE
-                            WHEN ? = 1 AND synced_path = ? THEN ?
-                            WHEN ? = 1 AND substr(synced_path, 1, ?) = ? THEN ? || substr(synced_path, ?)
-                            ELSE synced_path
-                        END
+                        dirty = ?
                     WHERE path = ?
                     """,
                     (
                         updated,
                         updated_parent,
                         dirty,
-                        int(update_synced),
-                        oldpath,
-                        newpath,
-                        int(update_synced),
-                        len(prefix),
-                        prefix,
-                        newpath.rstrip("/") + "/",
-                        len(prefix) + 1,
                         current,
                     ),
                 )
@@ -808,26 +795,29 @@ class SyncState:
                     len(prefix) + 1,
                 ),
             )
+            if update_synced:
+                self.note_remote_moved(newpath, oldpath, newpath)
 
-    def mark_synced_subtree(self, path):
+    def mark_synced_subtree(self, path, remote_drivewsid=None):
+        """Record that iCloud has the folder *remote_drivewsid* at *path* now.
+
+        It may have been renamed again or deleted since that was sent. What was
+        moved into it, deleted in it or added to it has its own changes to send.
+        """
         prefix = path.rstrip("/") + "/"
         with self.lock:
+            entry = self.get_entry_by_remote_id(remote_drivewsid) if remote_drivewsid else self.get_entry(path)
+            if entry is None:
+                return
+            if entry["synced_path"] and entry["synced_path"] != path:
+                self.note_remote_moved(entry["path"], entry["synced_path"], path)
             self.conn.execute(
-                """
-                UPDATE entries
-                SET synced_path = path,
-                    dirty = CASE
-                        WHEN path = ? THEN 0
-                        ELSE dirty
-                    END,
-                    tombstone = CASE
-                        WHEN path = ? THEN 0
-                        ELSE tombstone
-                    END,
-                    last_synced_at = ?
-                WHERE path = ? OR substr(path, 1, ?) = ?
-                """,
-                (path, path, int(time.time()), path, len(prefix), prefix),
+                "UPDATE entries SET dirty = 0, synced_path = path WHERE path = ? AND path = ? AND tombstone = 0",
+                (entry["path"], path),
+            )
+            self.conn.execute(
+                "UPDATE entries SET last_synced_at = ? WHERE path = ? OR substr(path, 1, ?) = ?",
+                (int(time.time()), path, len(prefix), prefix),
             )
             self.conn.commit()
 
@@ -862,16 +852,42 @@ class SyncState:
             self.conn.commit()
 
     def note_remote_moved(self, path, old, new):
-        """Record that iCloud now has the item at *path*, and what is in it, at *new* instead of *old*."""
-        with self.lock:
-            for entry in self._fetch_subtree(path):
-                synced_path = entry["synced_path"] or ""
-                if synced_path == old or synced_path.startswith(old.rstrip("/") + "/"):
-                    self.conn.execute(
-                        "UPDATE entries SET synced_path = ? WHERE path = ?",
-                        (new + synced_path[len(old):], entry["path"]),
-                    )
-            self.conn.commit()
+        """Record that iCloud now has the item at *path*, and what is in it, at *new* instead of *old*.
+
+        On iCloud, that still includes what was moved out of it or deleted here
+        if those changes have yet to be sent.
+        """
+        prefix = old.rstrip("/") + "/"
+        with self.lock, self.conn:
+            rows = self.conn.execute(
+                """
+                SELECT path, synced_path, dirty FROM entries
+                WHERE substr(synced_path, 1, ?) = ?
+                ORDER BY LENGTH(path)
+                """,
+                (len(prefix), prefix),
+            ).fetchall()
+            moved = {path}
+            for row in rows:
+                parent = os.path.dirname(row["path"])
+                # Another folder may have the old name by now. What isn't out of
+                # place belongs to that one, unless it is yet to be moved there.
+                if (
+                    parent in moved
+                    or row["path"] != row["synced_path"]
+                    or (row["dirty"] and not self._in_place(parent))
+                ):
+                    moved.add(row["path"])
+            self.conn.execute("UPDATE entries SET synced_path = ? WHERE path = ? AND synced_path = ?", (new, path, old))
+            self.conn.executemany(
+                "UPDATE entries SET synced_path = ? || substr(synced_path, ?) WHERE path = ?",
+                [(new.rstrip("/"), len(prefix), row["path"]) for row in rows if row["path"] in moved],
+            )
+
+    def _in_place(self, path):
+        """Return True if iCloud has the folder *path* just where it is here."""
+        entry = self.get_entry(path)
+        return bool(entry and entry["remote_drivewsid"] and not entry["dirty"] and entry["synced_path"] == path)
 
     REMOTE_IDENTITY = ("remote_drivewsid", "remote_docwsid", "remote_etag", "remote_zone", "remote_shareid")
 
@@ -3145,6 +3161,7 @@ class ICloudSyncEngine:
         if parent_node is None:
             self._note_upload_blocked(entry["path"])
             return
+        entry = self._moved_with_parent(entry)
 
         try:
             self._log_sync(
@@ -3167,11 +3184,16 @@ class ICloudSyncEngine:
 
             if entry["synced_path"] and entry["synced_path"] != entry["path"]:
                 self._sync_move_or_rename(entry)
-            self.state.mark_synced_subtree(entry["path"])
+            self.state.mark_synced_subtree(entry["path"], entry["remote_drivewsid"])
             self._log_sync("directory-sync-complete", path=entry["path"])
         except Exception as exc:
             self._note_api_error(exc, "folder", entry["path"])
             self.logger.error("Failed syncing directory %s: %s", entry["path"], exc)
+
+    def _moved_with_parent(self, entry):
+        """Read *entry* again: sending the move of its parent may have moved it on iCloud as well."""
+        current = self.state.get_entry(entry["path"])
+        return current if current and current["remote_drivewsid"] == entry["remote_drivewsid"] else entry
 
     def _sync_file(self, entry):
         with self._syncing(entry["path"]):
@@ -3182,6 +3204,7 @@ class ICloudSyncEngine:
         if parent_node is None:
             self._note_upload_blocked(entry["path"])
             return
+        entry = self._moved_with_parent(entry)
 
         try:
             self._log_sync(
@@ -3372,15 +3395,22 @@ class ICloudSyncEngine:
                     entry["remote_drivewsid"],
                     entry.get("remote_shareid"),
                 )
-            if old_name != new_name:
-                # If the rename fails, only that is left to do.
-                self.state.note_remote_moved(
-                    entry["path"], synced_path, normalize_icloud_path(new_parent + "/" + old_name)
-                )
+            # Noted at once: if what follows fails, only that is left to do.
+            moved_path = normalize_icloud_path(new_parent + "/" + old_name)
+            self._note_moved(entry["remote_drivewsid"], synced_path, moved_path)
+            synced_path = moved_path
         if old_name != new_name:
             if self._send_change(node, "rename", lambda: node.rename(new_name), insist=insist):
                 self.state.set_remote_etag(entry["remote_drivewsid"], node.data["etag"])
-        self._log_sync("move-complete", path=synced_path, target_path=entry["path"])
+            self._note_moved(entry["remote_drivewsid"], synced_path, entry["path"])
+        self._log_sync("move-complete", path=entry["synced_path"], target_path=entry["path"])
+
+    def _note_moved(self, remote_drivewsid, old, new):
+        with self.state.lock:
+            # It may have been renamed again here since that was sent.
+            current = self.state.get_entry_by_remote_id(remote_drivewsid)
+            if current:
+                self.state.note_remote_moved(current["path"], old, new)
 
     def _entry_allowed_to_sync(self, entry, warn=True):
         paths = [entry["path"]]

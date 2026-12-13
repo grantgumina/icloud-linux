@@ -234,5 +234,85 @@ class ChangedElsewhereTests(PlaceholderTestCase):
         self.assert_everywhere({"/x": b"theirs, and longer"})
 
 
+class OldTrashTests(PlaceholderTestCase):
+    """The first start after a version that synced the desktop trash like any folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/%s/" % self.TRASH[1:], self.TRASH + "/files/")
+        self.old_trash = self.cloud.find(self.TRASH + "/files")
+
+    def trash_like_before(self, path, sent=False):
+        """Move *path* to the trash and track it there, as a plain rename."""
+        name = self.TRASH + "/files/" + os.path.basename(path)
+        self.mirror.rename_path(path, name)
+        self.state.rename_tree(path, name)
+        if sent:
+            self.cloud.items[self.cloud.find(path)]["parent"] = self.old_trash
+            self.state.rename_tree(name, name, root_dirty=False)
+            for entry in self.state._fetch_subtree(name):
+                self.state.upsert_entry({**entry, "dirty": False, "synced_path": entry["path"]})
+
+    def start(self):
+        self.engine._reconcile_persistent_cache()
+
+    def icloud(self):
+        return {path: body for path, body in self.cloud.tree().items() if not path.startswith(self.TRASH)}
+
+    def test_files_that_were_not_downloaded_leave_the_trash(self):
+        self.have("/A/", "/A/here", "/pending")
+        self.have_placeholders("/A/there", "/b")
+        self.trash_like_before("/A", sent=True)
+        self.trash_like_before("/b")
+        before = self.cloud.tree()
+        self.assertEqual(self.fs.read(self.TRASH + "/files/b", 100, 0), -errno.EIO)
+
+        self.start()
+
+        self.assertEqual(self.mirror.listdir(self.TRASH + "/files"), ["A"])
+        self.assertEqual(self.mirror.listdir(self.TRASH + "/files/A"), ["here"])
+        self.assertEqual(self.fs.read(self.TRASH + "/files/A/here", 100, 0), b"/A/here")
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.cloud.tree(), before, "iCloud has the only copy")
+        self.crawl()
+        self.assertEqual(self.local(), {"/b": b"/b", "/pending": b"/pending"})
+
+    def test_moves_to_the_trash_that_were_not_sent_are_deletes_now(self):
+        self.have("/A/", "/A/x", "/f", "/g", "/emptied", "/sent")
+        for path in ("/A", "/f", "/g", "/emptied"):
+            self.trash_like_before(path)
+        self.trash_like_before("/sent", sent=True)
+        for name in ("emptied", "sent"):
+            self.mirror.remove_file(self.TRASH + "/files/" + name)
+            self.state.mark_tombstone(self.TRASH + "/files/" + name)
+        self.write("/g", b"new")
+
+        self.start()
+        self.start()
+
+        self.assertEqual(sorted(self.mirror.listdir(self.TRASH + "/files")), ["A", "f", "g"])
+        self.crawl()  # Nothing comes back before the deletes are sent.
+        self.assertEqual(self.local(), {"/g": b"new"})
+        for _ in range(2):
+            self.engine.sync_dirty_entries()
+            self.crawl()
+        self.assertEqual(self.icloud(), {"/g": b"new"})
+        self.assertEqual(sorted(path for what, path in self.cloud.log if what == "trash"), ["/A", "/emptied", "/f", "/g"])
+        self.assertIn(self.TRASH + "/files/sent", self.cloud.tree())
+        self.assertEqual(self.state.list_dirty_entries(), [])
+        self.assertEqual(self.mirror.read(self.TRASH + "/files/A/x", 10, 0), b"/A/x")
+
+    def test_trashed_folder_is_not_deleted_while_icloud_has_the_only_copy_of_something(self):
+        self.have("/A/", "/A/x", "/B/", "/B/sub/", "/B/sub/z")
+        self.have_placeholders("/A/there")
+        self.trash_like_before("/A")
+        self.trash_like_before("/B")
+        self.engine.exclude_paths = ["/B/sub"]
+        before = self.cloud.tree()
+        self.start()
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.cloud.tree(), before)
+
+
 if __name__ == "__main__":
     unittest.main()

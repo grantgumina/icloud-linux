@@ -1536,15 +1536,38 @@ class ICloudSyncEngine:
         Older versions synced ``/.Trash-<uid>`` like any other folder. Those
         entries are dropped from the sync state (so they stop uploading); the
         local files stay in place as the local trash. A copy already uploaded
-        to iCloud is left there untouched.
+        to iCloud is left there untouched. What iCloud still has at the place
+        it was trashed from is deleted there, as it would be now.
         """
-        forgotten = 0
-        for entry in self.state.list_entries():
-            if is_desktop_trash_path(entry["path"]):
-                self.state.remove_entry(entry["path"])
-                forgotten += 1
-        if forgotten:
-            self.logger.info("Stopped syncing %s entries under local desktop trash", forgotten)
+        entries = [entry for entry in self.state.list_entries() if is_desktop_trash_path(entry["path"])]
+        # These, and the folders they are in, can't be deleted on iCloud: it
+        # has the only copy, or they are excluded.
+        kept = [
+            entry["path"] for entry in entries
+            if is_placeholder(entry) or (entry["synced_path"] and not self._path_allowed(entry["synced_path"]))
+        ]
+        # What is in a folder comes before it, as set_aside_deletes() takes all of it.
+        for entry in reversed(entries):
+            path = entry["path"]
+            if (
+                entry["dirty"]
+                and entry["remote_drivewsid"]
+                and entry["synced_path"]
+                and not any(other == path or other.startswith(path + "/") for other in kept)
+            ):
+                self.state.mark_tombstone(path)
+                self.state.set_aside_deletes(path)
+                continue
+            if is_placeholder(entry):
+                self.mirror.remove_tree(path)
+                self.logger.warning(
+                    "%s was never downloaded, so it is no longer in the local trash. iCloud Drive still has it as %s",
+                    path,
+                    entry["synced_path"] or path,
+                )
+            self.state.remove_entry(path)
+        if entries:
+            self.logger.info("Stopped syncing %s entries under local desktop trash", len(entries))
 
     def _report_untracked(self, tracked):
         """Log what is in the mirror but not in the sync state, which nothing would ever upload.
@@ -4447,12 +4470,14 @@ class ICloudFS(Fuse):
             return -errno.EIO
 
     def read(self, path, size, offset):
+        entry = self.state.get_entry(path)
         if is_desktop_trash_path(path):
+            if entry and is_placeholder(entry):
+                return -errno.EIO  # From an older version; see _forget_desktop_trash_entries().
             try:
                 return self.mirror.read(path, size, offset)
             except OSError as exc:
                 return -(exc.errno or errno.EIO)
-        entry = self.state.get_entry(path)
         if not entry or entry["type"] != "file" or entry["tombstone"]:
             return -errno.ENOENT
 

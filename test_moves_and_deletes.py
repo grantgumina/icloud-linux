@@ -418,5 +418,86 @@ class ReusedNameTests(CloudTestCase):
         self.assert_everywhere({"/f": b"theirs"})
 
 
+class KeptDeletesTests(CloudTestCase):
+    """What happens to the folder that a deleted item was in must not bring the item back."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/A/", "/A/x", "/A/y")
+
+    def test_moved_into_a_new_folder_that_is_deleted_too(self):
+        for delete in (self.remove, self.trash):
+            with self.subTest(delete=delete.__name__):
+                self.fs.mkdir("/new", 0o755)
+                self.rename("/A/x", "/new/x")
+                delete("/new")
+                self.assert_everywhere({"/A": None, "/A/y": b"/A/y"})
+                self.have("/A/x")
+
+    def test_deleted_in_a_new_folder_that_is_moved_to_the_trash(self):
+        self.fs.mkdir("/new", 0o755)
+        self.rename("/A/x", "/new/x")
+        self.remove("/new/x")
+        self.trash("/new")
+        self.assert_everywhere({"/A": None, "/A/y": b"/A/y"})
+
+    def test_folder_created_again_and_deleted_again(self):
+        self.remove("/A")
+        self.fs.mkdir("/A", 0o755)
+        self.remove("/A")
+        self.assert_everywhere({})
+
+    def test_empty_new_folder_replaced(self):
+        self.fs.mkdir("/new", 0o755)
+        self.rename("/A/x", "/new/x")
+        self.remove("/new/x")
+        self.fs.mkdir("/other", 0o755)
+        self.rename("/other", "/new")
+        self.assert_everywhere({"/A": None, "/A/y": b"/A/y", "/new": None})
+
+    def test_folder_of_the_moved_item_is_deleted_on_icloud(self):
+        self.have("/B/", "/B/z")
+        self.rename("/A/x", "/B/x")
+        self.remove("/B/x")
+        self.cloud.items[self.cloud.find("/B")]["parent"] = TRASH_PARENT_ID
+        self.crawl()
+        self.assert_everywhere({"/A": None, "/A/y": b"/A/y"})
+
+    def test_moved_to_where_its_folder_was_and_to_the_trash_with_it(self):
+        self.rename("/A", "/B")
+        self.fs.mkdir("/A", 0o755)
+        self.rename("/B/x", "/A/x")
+        self.trash("/A")
+        self.assert_everywhere({"/B": None, "/B/y": b"/A/y"})
+
+    def test_undoing_the_delete_of_a_folder_keeps_earlier_ones_in_it(self):
+        self.remove("/A/x")
+        self.trash("/A")
+        self.undo("/A")
+        self.assert_everywhere({"/A": None, "/A/y": b"/A/y"})
+        self.assertEqual(self.cloud.log, [("trash", "/A/x")])
+
+    def test_undone_after_the_delete_was_sent(self):
+        self.remove("/A/x")
+        self.trash("/A")
+        self.engine.sync_dirty_entries()
+        self.undo("/A")
+        self.assert_everywhere({"/A": None, "/A/y": b"/A/y"})
+
+    def test_undone_while_the_delete_is_sent(self):
+        self.remove("/A/x")
+        self.trash("/A")
+        send = self.cloud.move_items_to_trash
+
+        def undo_first(remote_id, etag):
+            self.undo("/A")
+            return send(remote_id, etag)
+
+        self.cloud.move_items_to_trash = undo_first
+        self.engine.sync_dirty_entries()
+        self.cloud.move_items_to_trash = send
+        self.assert_everywhere({"/A": None, "/A/y": b"/A/y"})
+
+
 if __name__ == "__main__":
     unittest.main()

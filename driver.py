@@ -657,8 +657,12 @@ class SyncState:
             self.conn.commit()
 
     def remove_subtree(self, path):
+        """Forget *path* and what is below it, except deletes of items that are elsewhere on iCloud."""
         prefix = path.rstrip("/") + "/"
         with self.lock:
+            root = self.get_entry(path)
+            in_root = (root["synced_path"] or path) if root and root["remote_drivewsid"] else None
+            self.set_aside_deletes(path, in_root)
             self.conn.execute(
                 "DELETE FROM entries WHERE path = ? OR substr(path, 1, ?) = ?",
                 (path, len(prefix), prefix),
@@ -681,13 +685,21 @@ class SyncState:
         paths that were kept.
         """
         remote_id = deleted["remote_drivewsid"]
-        old_root = (deleted.get("synced_path") or deleted["path"]).rstrip("/")
         with self.lock:
             # An undone delete may also have been renamed since, and one still
             # to be sent may have been set aside.
             current = self.get_entry_by_remote_id(remote_id) if remote_id else self.get_entry(deleted["path"])
             if current is None:
                 return []
+            old_root = (current if remote_id else deleted)["synced_path"] or deleted["path"]
+            if remote_id and with_contents:
+                # iCloud deleted what was in it too.
+                prefix = old_root + "/"
+                self.conn.execute(
+                    "DELETE FROM entries WHERE dirty = 1 AND tombstone = 1 AND substr(synced_path, 1, ?) = ?",
+                    (len(prefix), prefix),
+                )
+                self.conn.commit()
             if current["tombstone"]:
                 if with_contents:
                     self.remove_subtree(current["path"])
@@ -703,18 +715,30 @@ class SyncState:
                     self.clear_remote_identity(entry["path"])
             return [entry["path"] for entry in kept]
 
-    def set_aside_deletes(self, path):
-        """Free *path*, and every path below it, of deletes that iCloud has yet to get."""
+    def set_aside_deletes(self, path, except_in=None):
+        """Free *path*, and every path below it, of deletes that iCloud has yet to get.
+
+        Leaves those of *except_in*, a path on iCloud, and of what is in it there.
+        """
         prefix = path.rstrip("/") + "/"
         with self.lock, self.conn:
-            self.conn.execute(
+            for entry in self.conn.execute(
                 """
-                UPDATE entries
-                SET path = ? || rowid, parent_path = '/', synced_path = COALESCE(synced_path, path)
+                SELECT rowid, path, synced_path, remote_drivewsid FROM entries
                 WHERE dirty = 1 AND tombstone = 1 AND (path = ? OR substr(path, 1, ?) = ?)
                 """,
-                (self.ASIDE_PREFIX + uuid.uuid4().hex + "-", path, len(prefix), prefix),
-            )
+                (path, len(prefix), prefix),
+            ).fetchall():
+                synced_path = entry["synced_path"] or entry["path"]
+                if except_in and (synced_path + "/").startswith(except_in + "/"):
+                    continue
+                if not entry["remote_drivewsid"]:
+                    self.conn.execute("DELETE FROM entries WHERE rowid = ?", (entry["rowid"],))
+                    continue
+                self.conn.execute(
+                    "UPDATE entries SET path = ?, parent_path = '/', synced_path = ? WHERE rowid = ?",
+                    (self.ASIDE_PREFIX + uuid.uuid4().hex, synced_path, entry["rowid"]),
+                )
 
     def rename_tree(self, oldpath, newpath, root_dirty=True, update_synced=False):
         """Move the entry at *oldpath*, and those below it, to *newpath*: all of them, or none if that fails."""
@@ -3577,7 +3601,6 @@ class ICloudFS(Fuse):
                     self.logger.error("Failed downloading %s before trashing: %s", item["path"], exc)
                     return -errno.EIO
 
-        root_remote_path = entry.get("synced_path") or entry["path"]
         tombstones = []
         if entry["remote_drivewsid"]:
             tombstones.append(entry)
@@ -3585,24 +3608,23 @@ class ICloudFS(Fuse):
             # Children normally go to iCloud's trash with their parent folder.
             # A child moved in from elsewhere whose move has not synced yet
             # still lives at its old remote location, so trash it separately.
-            item_remote_path = item.get("synced_path") or item["path"]
-            inside_root = item_remote_path == root_remote_path or item_remote_path.startswith(
-                root_remote_path.rstrip("/") + "/"
-            )
-            if item["remote_drivewsid"] and not inside_root:
+            # (remove_subtree() keeps the delete of one that was deleted.)
+            inside_root = entry["remote_drivewsid"] and self._was_inside(item, entry)
+            if item["remote_drivewsid"] and not inside_root and not item["tombstone"]:
                 tombstones.append(item)
 
         try:
             if self.mirror.exists(newpath):
                 self.mirror.remove_tree(newpath)
-            self.mirror.rename_path(oldpath, newpath)
-            # Read again: downloading recorded checksums.
-            subtree = self.state._fetch_subtree(normalize_icloud_path(oldpath))
-            self._remember_trashed(newpath, subtree)
-            self.state.remove_subtree(normalize_icloud_path(oldpath))
-            for item in tombstones:
-                self.state.upsert_entry({**item, "tombstone": True, "dirty": True})
-                self.state.queue_op("delete", item["path"])
+            with self.state.lock:
+                self.mirror.rename_path(oldpath, newpath)
+                # Read again: downloading recorded checksums.
+                subtree = self.state._fetch_subtree(normalize_icloud_path(oldpath))
+                self._remember_trashed(newpath, subtree)
+                self.state.remove_subtree(normalize_icloud_path(oldpath))
+                for item in tombstones:
+                    self.state.upsert_entry({**item, "tombstone": True, "dirty": True})
+                    self.state.queue_op("delete", item["path"])
             self._log_file_op("trash", oldpath, target_path=newpath, remote_deletes=len(tombstones))
             return 0
         except Exception as exc:
@@ -3658,11 +3680,30 @@ class ICloudFS(Fuse):
                 # entry must not change between reading and writing it.
                 with self.state.lock:
                     self._track_restored(path, entry_type, stats, checksum, newpath, before)
+            with self.state.lock:
+                self._delete_again(newpath, trashed)
             self._log_file_op("restore", oldpath, target_path=newpath, entries=len(restored))
             return 0
         except Exception as exc:
             self.logger.error("Error restoring %s from local trash to %s: %s", oldpath, newpath, exc)
             return -errno.EIO
+
+    def _delete_again(self, root, trashed):
+        """Bring back the unsent deletes of what was in the folder restored to *root*, if it is the one iCloud still has.
+
+        They were dropped when the folder was moved to the trash. The caller holds state.lock.
+        """
+        folder = self.state.get_entry(root)
+        if not folder or not folder["remote_drivewsid"]:
+            return
+        for entry in trashed:
+            if (
+                entry["tombstone"]
+                and self._was_inside(entry, folder)
+                and not self.state.get_entry(entry["path"])
+                and not self.state.get_entry_by_remote_id(entry["remote_drivewsid"])
+            ):
+                self.state.upsert_entry(entry)
 
     def _track_restored(self, path, entry_type, stats, checksum, root, before):
         """Track one item restored from the trash to *root* or below. The caller holds state.lock.

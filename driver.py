@@ -305,6 +305,15 @@ def row_to_dict(row):
     return dict(row) if row is not None else None
 
 
+def is_placeholder(entry):
+    """Return True for a file that has no contents here, only zeros of the right size.
+
+    That is so whenever it isn't hydrated, even if it is dirty: then it was
+    only renamed or touched. It must not be read, kept or uploaded like that.
+    """
+    return entry["type"] == "file" and not entry["hydrated"] and not entry["tombstone"]
+
+
 def short_error(exc, limit=200):
     """Return a one-line description of *exc*, at most *limit* characters."""
     text = " ".join(str(exc).split()) or type(exc).__name__
@@ -1571,12 +1580,18 @@ class ICloudSyncEngine:
                     recreated_dirs += 1
                 continue
 
-            if self.mirror.exists(path):
+            exists = self.mirror.exists(path)
+            if not entry["remote_drivewsid"] and not (entry["hydrated"] and exists):
+                self.logger.warning("Forgetting %s: neither iCloud nor this computer has its contents", path)
+                if exists:
+                    self.mirror.remove_file(path)
+                self.state.remove_entry(path)
+                continue
+
+            if exists:
                 stats = self.mirror.stat_local(path)
                 checksum = entry.get("local_sha256")
-                hydrated = bool(entry["hydrated"])
-                if entry["type"] == "file" and (hydrated or not entry["remote_drivewsid"]):
-                    hydrated = True
+                if entry["type"] == "file" and entry["hydrated"]:
                     # Only recompute the SHA256 if size or mtime changed since
                     # the last recorded sync — reading every file on startup is
                     # the cause of the 4-minute / 11 GB memory blowup at boot.
@@ -1589,29 +1604,14 @@ class ICloudSyncEngine:
                         **entry,
                         "size": stats.st_size,
                         "mtime": int(stats.st_mtime),
-                        "hydrated": hydrated,
                         "local_sha256": checksum,
                     }
                 )
                 continue
 
             missing_files += 1
-            if entry["remote_drivewsid"]:
-                self.mirror.materialize_placeholder(path, entry["size"], entry["mtime"])
-                self.state.upsert_entry({**entry, "hydrated": entry["size"] == 0})
-            else:
-                self.mirror.create_file(path)
-                stats = self.mirror.stat_local(path)
-                checksum = self.mirror.file_sha256(path)
-                self.state.upsert_entry(
-                    {
-                        **entry,
-                        "size": stats.st_size,
-                        "mtime": int(stats.st_mtime),
-                        "hydrated": True,
-                        "local_sha256": checksum,
-                    }
-                )
+            self.mirror.materialize_placeholder(path, entry["size"], entry["mtime"])
+            self.state.upsert_entry({**entry, "hydrated": entry["size"] == 0})
 
         self.logger.info(
             "Persistent cache ready: %s entries, %s directories recreated, %s files queued for hydration",
@@ -1625,13 +1625,14 @@ class ICloudSyncEngine:
         return (node_type or "").lower() in DIRECTORY_NODE_TYPES
 
     def ensure_local_file(self, path):
-        if not self._path_allowed(path):
-            return
+        """Download the file at *path* if only a placeholder is here; raise if that can't be done."""
         entry = self.state.get_entry(path)
         if not entry or entry["type"] != "file" or entry["tombstone"]:
             return
         if entry["hydrated"] and self.mirror.exists(path):
             return
+        if not self._path_allowed(path):
+            raise PermissionError(errno.EACCES, "Not downloaded, as it is outside what is synced", path)
 
         lock = self._path_lock(path)
         with lock:
@@ -1641,20 +1642,7 @@ class ICloudSyncEngine:
             if entry["hydrated"] and self.mirror.exists(path):
                 return
             if not entry["remote_drivewsid"]:
-                self._log_sync("hydrate-local", level=logging.DEBUG, path=path)
-                if not self.mirror.exists(path):
-                    self.mirror.create_file(path)
-                checksum = self.mirror.file_sha256(path)
-                stats = self.mirror.stat_local(path)
-                self.state.mark_hydrated(path, checksum, stats.st_size, int(stats.st_mtime))
-                self._log_sync(
-                    "hydrate-complete",
-                    level=logging.INFO,
-                    path=path,
-                    source="local",
-                    size=stats.st_size,
-                )
-                return
+                raise RuntimeError("neither iCloud nor this computer has its contents")
 
             self._log_sync(
                 "hydrate-start",
@@ -2444,6 +2432,21 @@ class ICloudSyncEngine:
         if not hydrated:
             self._schedule_download(newpath)
         return renamed or should_replace
+
+    def _forget_placeholder(self, entry):
+        """Remove a file that was never downloaded; return False if it isn't just a placeholder any more."""
+        with self.state.lock:
+            current = self.state.get_entry(entry["path"])
+            if (
+                not current
+                or not is_placeholder(current)
+                or current["remote_drivewsid"] != entry["remote_drivewsid"]
+            ):
+                return False
+            self.mirror.remove_tree(entry["path"])
+            self.state.remove_entry(entry["path"])
+        self.logger.warning("Removing %s, which was never downloaded: there are no contents to keep", entry["path"])
+        return True
 
     def _resolve_conflict(self, entry):
         if self.conflict_mode != "copy":
@@ -3317,6 +3320,8 @@ class ICloudSyncEngine:
             if missing:
                 self._log_sync("file-missing-marked-tombstone", path=entry["path"])
                 return
+            if is_placeholder(entry) and not entry["remote_drivewsid"] and self._forget_placeholder(entry):
+                return
 
             self.ensure_local_file(entry["path"])
 
@@ -3750,13 +3755,7 @@ class ICloudFS(Fuse):
         # The local trash must hold real bytes so a restore never uploads an
         # empty placeholder. Download anything that is still remote-only.
         for item in subtree:
-            if (
-                item["type"] == "file"
-                and not item["tombstone"]
-                and not item["hydrated"]
-                and not item["dirty"]
-                and item["remote_drivewsid"]
-            ):
+            if is_placeholder(item):
                 try:
                     self.sync_engine.ensure_local_file(item["path"])
                 except Exception as exc:
@@ -3764,12 +3763,15 @@ class ICloudFS(Fuse):
                     return -errno.EIO
 
         try:
-            if self.mirror.exists(newpath):
-                self.mirror.remove_tree(newpath)
             with self.state.lock:
-                self.mirror.rename_path(oldpath, newpath)
-                # Read again: downloading recorded checksums.
+                # Read again: downloading recorded checksums, and a check may
+                # have found new files or versions meanwhile.
                 subtree = self.state._fetch_subtree(normalize_icloud_path(oldpath))
+                if any(is_placeholder(item) for item in subtree):
+                    raise RuntimeError("iCloud has new contents for it that are not downloaded yet")
+                if self.mirror.exists(newpath):
+                    self.mirror.remove_tree(newpath)
+                self.mirror.rename_path(oldpath, newpath)
                 tombstones = []
                 deleted_too = self.state.deleted_with(entry)
                 for item in subtree:
@@ -4316,7 +4318,7 @@ class ICloudFS(Fuse):
             self.sync_engine.note_folder_opened(os.path.dirname(path) or "/")
             self.sync_engine.revalidate_file(path)
             return 0
-        if entry and entry["type"] == "file" and not entry["hydrated"] and not entry["dirty"]:
+        if entry and is_placeholder(entry):
             if not self._is_authenticated() or self.sync_engine is None:
                 # No session: serve what we have locally; remote files return EIO
                 if not self.mirror.exists(path):
@@ -4325,6 +4327,10 @@ class ICloudFS(Fuse):
                     )
                     return -errno.EIO
                 return 0
+            if not self.sync_engine._path_allowed(path):
+                # Never downloaded, so there is nothing to read.
+                self._log_file_op("open", path, level=logging.DEBUG, reason="path-policy")
+                return -errno.EACCES
             try:
                 self.sync_engine.ensure_local_file(path)
             except Exception as exc:
@@ -4382,7 +4388,7 @@ class ICloudFS(Fuse):
             return -errno.ENOENT
 
         try:
-            if not entry["hydrated"] and not entry["dirty"]:
+            if not entry["hydrated"]:
                 if self.sync_engine is None:
                     # No session — cannot hydrate; if placeholder exists it has no data
                     self.logger.warning(
@@ -4408,7 +4414,7 @@ class ICloudFS(Fuse):
         if not self._mutation_allowed("write", path):
             return -errno.EACCES
         entry = self.state.get_entry(path)
-        if entry and not entry["hydrated"] and entry["remote_drivewsid"]:
+        if entry and not entry["hydrated"]:
             try:
                 self.sync_engine.ensure_local_file(path)
             except Exception as exc:
@@ -4643,7 +4649,7 @@ class ICloudFS(Fuse):
         if not self._mutation_allowed("truncate", path):
             return -errno.EACCES
         entry = self.state.get_entry(path)
-        if entry and not entry["hydrated"] and entry["remote_drivewsid"]:
+        if entry and not entry["hydrated"]:
             try:
                 self.sync_engine.ensure_local_file(path)
             except Exception as exc:

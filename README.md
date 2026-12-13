@@ -219,6 +219,9 @@ With this config:
 - `/Downloads/Large Archive/*` → stubs only; mutations rejected
 - Everything else on iCloud → stubs only; mutations rejected
 
+A stub shows a file's name, size and date. Opening one fails with `EACCES`,
+since its contents are never downloaded.
+
 For a rename or move, both the source and destination must be permitted.
 When you're ready to synchronize an excluded folder, remove it from
 `exclude_paths` and restart the service.

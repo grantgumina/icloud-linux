@@ -1027,7 +1027,9 @@ class StatusPublisher:
             and isinstance(self.config.get("refresh_interval_s"), (int, float))
             and isinstance(last.get("completed_at"), (int, float))
         ):
-            next_due = last["completed_at"] + self.config["refresh_interval_s"]
+            # The engine waits longer after iCloud throttled a crawl.
+            factor = _num(getattr(engine, "refresh_interval_factor", 1), 1)
+            next_due = last["completed_at"] + self.config["refresh_interval_s"] * factor
         return {
             "running": running,
             "reason": status.get("reason") if running else None,

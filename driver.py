@@ -1173,11 +1173,28 @@ class ICloudSyncEngine:
     FOLDERS_PER_REQUEST = 25
     # Wait this long before repeating a request that iCloud throttled.
     THROTTLED_RETRY_SECONDS = 3
+    # If that doesn't help, a crawl pauses this long once and then gives up.
+    # Each crawl that ends that way doubles the wait for the next one, up to
+    # this many times the configured interval.
+    THROTTLED_CRAWL_PAUSE_SECONDS = 60
+    THROTTLED_MAX_INTERVAL_FACTOR = 4
+    # How long opened folders are not checked after iCloud throttled a check.
+    THROTTLED_FOLDER_PAUSE_SECONDS = 300
     # With revalidate_on_open, a folder is re-listed when it is opened, and
     # then this often while it stays active (opened in the last half hour).
     ACTIVE_FOLDER_SECONDS = 1800
     ACTIVE_FOLDER_INTERVAL_SECONDS = 60
     ACTIVE_FOLDER_LIMIT = 50
+    # A folder opened again this soon after a check is not checked again.
+    FOLDER_FRESH_SECONDS = 10
+    # Opening a folder waits this long for its check, so that the listing is
+    # current. Only a few opens in a row wait, so that a program walking many
+    # folders isn't held up, and none do for a while after a check was too slow.
+    FOLDER_WAIT_SECONDS = 1.0
+    FOLDER_WAITS_LIMIT = 4
+    FOLDER_WAITS_WINDOW_SECONDS = 10
+    FOLDER_SLOW_SECONDS = 30
+    FOLDER_QUICK_SECONDS = 5
     # A program that walks the whole drive opens every folder. Past this many
     # waiting folders, the rest are left to the next full crawl.
     OPENED_FOLDER_LIMIT = 200
@@ -1292,6 +1309,14 @@ class ICloudSyncEngine:
         self.folder_listed_at = {}
         self.opened_folders = {}
         self.folders_lock = threading.Lock()
+        # Folders being checked now; folders_checked is notified when they are done.
+        self.folders_checking = set()
+        self.folders_checked = threading.Condition(self.folders_lock)
+        self.folder_waits = deque()  # When recent opens waited (monotonic).
+        self.folder_no_wait_until = 0
+        self.folder_checks_paused_until = 0
+        # The scheduled crawl's interval is multiplied by this (see _refresh_loop()).
+        self.refresh_interval_factor = 1
         self.folder_opened_event = threading.Event()
         self.revalidate_lock = threading.Lock()
         self.revalidate_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-revalidate")
@@ -1871,21 +1896,23 @@ class ICloudSyncEngine:
             if isinstance(item, dict) and item.get("drivewsid") in (None, node.data["drivewsid"])
         }
 
-    def _list_ahead(self, batch_executor, queue):
-        """List the next folders in *queue* in batches.
+    def _list_ahead(self, batch_executor, queue, parallel):
+        """List the next folders in *queue*, *parallel* batches at once.
 
-        Returns {drivewsid: (children, requested at)}. Folders missing from it,
+        Returns ({drivewsid: (children, requested at)}, trouble), where trouble
+        is the error if iCloud throttled a batch, True if one was too slow,
+        and otherwise None. Folders missing from it,
         for whatever reason, are for the caller to list one at a time, which
         also decides how a failure is handled.
         """
         nodes = []
         for node, _path in queue:
-            if len(nodes) >= self.CRAWL_PARALLEL_REQUESTS * self.FOLDERS_PER_REQUEST:
+            if len(nodes) >= parallel * self.FOLDERS_PER_REQUEST:
                 break
             if isinstance(node, DriveNode):
                 nodes.append(node)
         if len(nodes) < 2:
-            return {}
+            return {}, None
 
         def request(batch):
             listed_at, started = time.time(), time.monotonic()
@@ -1903,18 +1930,45 @@ class ICloudSyncEngine:
             if self.stop_event.is_set():
                 raise CrawlAborted("stopping")
             wait_for_futures(futures, timeout=0.5)
-        ahead = {}
+        ahead, trouble = {}, None
         for future in futures:
             if not future.done():
+                trouble = trouble or True
                 self.logger.warning("Timed out listing a batch of folders; listing them one at a time")
             elif future.exception() is not None:
+                if classify_icloud_error(future.exception()) == "throttled":
+                    trouble = future.exception()
+                    continue
                 self.logger.warning(
                     "Could not list a batch of folders (%s); listing them one at a time",
                     _error_summary(future.exception()),
                 )
             else:
                 ahead.update(future.result())
-        return ahead
+        return ahead, trouble
+
+    def _list_ahead_gently(self, batch_executor, queue, parallel):
+        """Like _list_ahead(), but stop the crawl if iCloud keeps throttling it.
+
+        Returns the listings, how many folders were tried and how many
+        batches to send at once from now on.
+        """
+        tried = min(len(queue), parallel * self.FOLDERS_PER_REQUEST)
+        ahead, trouble = self._list_ahead(batch_executor, queue, parallel)
+        if isinstance(trouble, Exception):
+            self.logger.warning(
+                "iCloud is throttling requests; pausing the crawl for %ss", self.THROTTLED_CRAWL_PAUSE_SECONDS
+            )
+            if self.stop_event.wait(self.THROTTLED_CRAWL_PAUSE_SECONDS):
+                raise CrawlAborted("stopping")
+            tried = min(len(queue), self.FOLDERS_PER_REQUEST)
+            again, trouble = self._list_ahead(batch_executor, queue, 1)
+            ahead.update(again)
+            # A first crawl (empty cache) keeps going, one folder at a time.
+            if isinstance(trouble, Exception) and self.has_persistent_cache():
+                raise RemoteCrawlError(f"iCloud is throttling requests: {trouble}") from trouble
+            parallel = 1
+        return ahead, tried, 1 if trouble else parallel
 
     def _crawl_wants(self, path):
         """Return True if the crawl should list the folder at *path*.
@@ -1948,13 +2002,14 @@ class ICloudSyncEngine:
         ahead = {}
         # Folders at the front of the queue that a batch has already been tried for.
         tried_ahead = 0
+        parallel = self.CRAWL_PARALLEL_REQUESTS
 
         while queue:
             if self.stop_event.is_set():
                 raise CrawlAborted("stopping")
             if not tried_ahead:
-                ahead = self._list_ahead(batch_executor, queue)
-                tried_ahead = min(len(queue), self.CRAWL_PARALLEL_REQUESTS * self.FOLDERS_PER_REQUEST)
+                listed, tried_ahead, parallel = self._list_ahead_gently(batch_executor, queue, parallel)
+                ahead.update(listed)
             tried_ahead -= 1
             node, path = queue.popleft()
             scanned_folders += 1
@@ -2635,13 +2690,17 @@ class ICloudSyncEngine:
                 complete=crawl.get("complete"),
                 folders_failed=crawl.get("folders_failed"),
             )
+            self.refresh_interval_factor = 1
             # An incomplete crawl applied what it found but skipped deletions.
             return crawl.get("complete", True)
         except CrawlAborted as exc:
             self.logger.info("Remote refresh stopped (%s): %s", reason, exc)
             return False
         except Exception as exc:
-            self._note_api_error(exc, "refresh")
+            if self._note_api_error(exc, "refresh") == "throttled":
+                self.refresh_interval_factor = min(
+                    self.refresh_interval_factor * 2, self.THROTTLED_MAX_INTERVAL_FACTOR
+                )
             self.logger.error("Remote refresh failed (%s): %s", reason, exc)
             return False
         finally:
@@ -2722,7 +2781,9 @@ class ICloudSyncEngine:
             self.logger.info("Starting background remote refresh from persistent cache")
             self._run_remote_refresh("startup")
         while not self.stop_event.is_set():
-            manual = self.refresh_now_event.wait(self.remote_refresh_interval_seconds)
+            manual = self.refresh_now_event.wait(
+                self.remote_refresh_interval_seconds * self.refresh_interval_factor
+            )
             self.refresh_now_event.clear()
             if self.stop_event.is_set():
                 break
@@ -2741,17 +2802,46 @@ class ICloudSyncEngine:
             while len(self.active_folders) > self.ACTIVE_FOLDER_LIMIT:
                 del self.active_folders[next(iter(self.active_folders))]
             last = self.folder_listed_at.get(path)
-            if last is not None and now - last < self.revalidate_ttl_seconds:
+            if last is not None and now - last < min(self.FOLDER_FRESH_SECONDS, self.revalidate_ttl_seconds):
+                return
+            if now < self.folder_checks_paused_until or path in self.folders_checking:
                 return
             if path in self.opened_folders or len(self.opened_folders) >= self.OPENED_FOLDER_LIMIT:
                 return
             self.opened_folders[path] = now
         self.folder_opened_event.set()
 
+    def wait_for_folder_check(self, path):
+        """Wait briefly for a check of the folder at *path* that is due or running.
+
+        Runs on FUSE threads. If iCloud doesn't answer in time, the caller
+        lists what is known and the check goes on in the background.
+        """
+        with self.folders_checked:
+            def pending():
+                return path in self.opened_folders or path in self.folders_checking
+
+            now = time.monotonic()
+            while self.folder_waits and now - self.folder_waits[0] >= self.FOLDER_WAITS_WINDOW_SECONDS:
+                self.folder_waits.popleft()
+            if (
+                not pending()
+                or self.is_shutdown
+                or self.auth_expired_since is not None
+                or now < self.folder_no_wait_until
+                or len(self.folder_waits) >= self.FOLDER_WAITS_LIMIT
+            ):
+                return
+            self.folder_waits.append(now)
+            if not self.folders_checked.wait_for(lambda: not pending(), self.FOLDER_WAIT_SECONDS):
+                self.folder_no_wait_until = time.monotonic() + self.FOLDER_SLOW_SECONDS
+
     def _take_folders_to_refresh(self):
         """Return up to one request's worth of folders that are due, opened ones first."""
         now = time.monotonic()
         with self.folders_lock:
+            if now < self.folder_checks_paused_until:
+                return []
             self.active_folders = {
                 path: opened for path, opened in self.active_folders.items()
                 if now - opened < self.ACTIVE_FOLDER_SECONDS
@@ -2774,27 +2864,45 @@ class ICloudSyncEngine:
             for path in due:
                 self.opened_folders.pop(path, None)
                 self.folder_listed_at[path] = now
+            self.folders_checking.update(due)
         return due
+
+    def _folders_done(self, paths, seconds):
+        """Wake the opens that wait for *paths*, whose check took this many *seconds*."""
+        with self.folders_checked:
+            if seconds < self.FOLDER_QUICK_SECONDS:
+                # Only just too slow, such as for many new files: opens may wait again.
+                self.folder_no_wait_until = 0
+            self.folders_checking.difference_update(paths)
+            self.folders_checked.notify_all()
 
     def _folder_refresh_loop(self):
         while not self.stop_event.is_set():
             self.folder_opened_event.wait(10)
             self.folder_opened_event.clear()
             # Opening one folder often opens others: ask for them together.
-            if self.stop_event.wait(0.2):
+            if self.stop_event.wait(0.1):
                 return
             while not self.stop_event.is_set() and self.auth_expired_since is None:
                 paths = self._take_folders_to_refresh()
                 if not paths:
                     break
+                started = time.monotonic()
                 try:
                     self._refresh_folders(paths)
                     self._end_folder_check("checked")
                 except Exception as exc:
                     self._end_folder_check("failed")
-                    self._note_api_error(exc, "folder-refresh")
+                    if self._note_api_error(exc, "folder-refresh") == "throttled":
+                        with self.folders_lock:
+                            self.folder_checks_paused_until = (
+                                time.monotonic() + self.THROTTLED_FOLDER_PAUSE_SECONDS
+                            )
+                            self.opened_folders.clear()
                     self.logger.warning("Could not refresh opened folders: %s", _error_summary(exc))
                     break
+                finally:
+                    self._folders_done(paths, time.monotonic() - started)
 
     def _end_folder_check(self, state):
         check = self.folder_check
@@ -4052,8 +4160,12 @@ class ICloudFS(Fuse):
 
         self._log_file_op("readdir", path, level=logging.DEBUG)
         if self.sync_engine is not None:
-            # Opt-in (revalidate_on_open): check iCloud in the background.
+            # Opt-in (revalidate_on_open): check iCloud before listing, if it answers quickly.
             self.sync_engine.note_folder_opened(path)
+            self.sync_engine.wait_for_folder_check(path)
+            # The check may have found that the folder was deleted.
+            if not self.mirror.is_dir(path):
+                return -errno.ENOENT
         entries = [".", ".."] + sorted(self.mirror.listdir(path))
         for entry in entries:
             yield fuse.Direntry(entry)

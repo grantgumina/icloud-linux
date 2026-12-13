@@ -2,11 +2,14 @@
 
 import errno
 import os
+import runpy
+import sys
+import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import test_moves_and_deletes
-from driver import TRASH_PARENT_ID
+from driver import TRASH_PARENT_ID, LocalMirror, SyncState
 
 
 class PlaceholderTestCase(test_moves_and_deletes.CloudTestCase):
@@ -312,6 +315,31 @@ class OldTrashTests(PlaceholderTestCase):
         self.start()
         self.engine.sync_dirty_entries()
         self.assertEqual(self.cloud.tree(), before)
+
+
+class HydrateDirTests(unittest.TestCase):
+    def test_placeholders_are_downloaded(self):
+        with tempfile.TemporaryDirectory() as home:
+            mirror = LocalMirror(home)
+            state = SyncState(os.path.join(home, "state.sqlite3"))
+            mirror.materialize_placeholder("/a", 100, 1)
+            state.upsert_entry({
+                "path": "/a", "type": "file", "parent_path": "/", "size": 100, "mtime": 1,
+                "remote_drivewsid": "a", "remote_docwsid": "a",
+            })
+            os.makedirs(os.path.join(home, ".config/icloud-linux"))
+            with open(os.path.join(home, ".config/icloud-linux/config.yaml"), "w") as config:
+                config.write("username: u\npassword: p\ncache_dir: %s\n" % home)
+            api = Mock(requires_2fa=False, requires_2sa=False)
+            api.drive.get_file.return_value = Mock(
+                raw=Mock(read=lambda: b""), iter_content=lambda size: iter([b"r" * 60, b"r" * 40])
+            )
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hydrate_dir.py")
+            with patch.dict(os.environ, HOME=home), patch.object(sys, "argv", [script, "/a"]), \
+                    patch("pyicloud.PyiCloudService", return_value=api), patch("requests.post"), patch("logging.basicConfig"):
+                runpy.run_path(script)
+            self.assertEqual(mirror.read("/a", 1000, 0), b"r" * 100)
+            self.assertEqual(state.get_entry("/a")["hydrated"], 1)
 
 
 if __name__ == "__main__":

@@ -158,6 +158,7 @@ class CloudTestCase(test_driver.DesktopTestCase):
             self.assertEqual(self.fs.create(path, 0o644), 0)
         self.assertEqual(self.fs.truncate(path, 0), 0)
         self.assertEqual(self.fs.write(path, body, 0), len(body))
+        self.assertEqual(self.fs.release(path, os.O_WRONLY), 0)
 
     def rename(self, oldpath, newpath):
         self.assertEqual(self.fs.rename(oldpath, newpath), 0)

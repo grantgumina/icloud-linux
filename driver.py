@@ -1029,6 +1029,8 @@ class ICloudSyncEngine:
     # requests at once, each for this many folders.
     CRAWL_PARALLEL_REQUESTS = 4
     FOLDERS_PER_REQUEST = 25
+    # How long to use pyicloud's drive object before asking for it again (see drive).
+    DRIVE_RENEW_SECONDS = 600
     # Wait this long before repeating a request that iCloud throttled.
     THROTTLED_RETRY_SECONDS = 3
     # With revalidate_on_open, a folder is re-listed when it is opened, and
@@ -1136,10 +1138,27 @@ class ICloudSyncEngine:
         self.active_folders = {}
         self.folder_listed_at = {}
         self.opened_folders = {}
+        self.drive_lock = threading.Lock()
+        self.known_drive = None
+        self.drive_renew_at = 0
         self.folders_lock = threading.Lock()
         self.folder_opened_event = threading.Event()
         self.revalidate_lock = threading.Lock()
         self.revalidate_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-revalidate")
+
+    @property
+    def drive(self):
+        """pyicloud's drive object.
+
+        Use this, not api.drive: every read of that sends at least one request
+        to iCloud, to check that the session may still use iCloud Drive. Here
+        that happens now and then, and after the session was refused.
+        """
+        with self.drive_lock:
+            if self.known_drive is None or time.monotonic() >= self.drive_renew_at:
+                self.known_drive = self.api.drive
+                self.drive_renew_at = time.monotonic() + self.DRIVE_RENEW_SECONDS
+            return self.known_drive
 
     def _log_sync(self, event, level=logging.INFO, **fields):
         details = " ".join(f"{key}={value!r}" for key, value in fields.items() if value is not None)
@@ -1540,7 +1559,7 @@ class ICloudSyncEngine:
 
     def _folder_children(self, answers):
         return {
-            remote_id: [DriveNode(self.api.drive, item) for item in data["items"]]
+            remote_id: [DriveNode(self.drive, item) for item in data["items"]]
             for remote_id, data in answers.items()
             if data.get("drivewsid") == remote_id and isinstance(data.get("items"), list)
         }
@@ -1558,7 +1577,7 @@ class ICloudSyncEngine:
             if node.data.get("shareID"):
                 item["shareID"] = node.data["shareID"]
             payload.append(item)
-        drive = self.api.drive
+        drive = self.drive
 
         def request():
             response = drive.session.post(
@@ -1651,7 +1670,7 @@ class ICloudSyncEngine:
         snapshot = {}
         queue = deque()
         try:
-            root = self.api.drive.root
+            root = self.drive.root
         except Exception as exc:
             raise RemoteCrawlError(f"Could not read the iCloud Drive root: {exc}") from exc
         queue.append((root, "/"))
@@ -2160,6 +2179,7 @@ class ICloudSyncEngine:
             category = classify_icloud_error(exc)
             where = op if path is None else "%s %s" % (op, path)
             if category in ("auth", "terms"):
+                self.drive_renew_at = 0
                 with self.api_state_lock:
                     newly_expired = self.auth_expired_since is None
                     if newly_expired:
@@ -2474,7 +2494,7 @@ class ICloudSyncEngine:
     def _folder_to_refresh(self, path):
         """Return the remote node of a folder that is in sync, or None."""
         if path == "/":
-            return DriveNode(self.api.drive, {"drivewsid": ROOT_DRIVEWSID})
+            return DriveNode(self.drive, {"drivewsid": ROOT_DRIVEWSID})
         entry = self.state.get_entry(path)
         if (
             not entry
@@ -2768,7 +2788,7 @@ class ICloudSyncEngine:
             destination = self._remote_node_for_path(new_parent)
             if destination is None:
                 raise RuntimeError(f"Remote parent not available for {new_parent}")
-            self.api.drive.move_nodes_to_node([node], destination)
+            self.drive.move_nodes_to_node([node], destination)
             node = self._refresh_node_by_id(
                 entry["remote_drivewsid"],
                 entry.get("remote_shareid"),
@@ -2799,7 +2819,7 @@ class ICloudSyncEngine:
     def _ensure_remote_parent(self, path):
         parent_path = os.path.dirname(path) or "/"
         if parent_path == "/":
-            return self.api.drive.root
+            return self.drive.root
         parent_entry = self.state.get_entry(parent_path)
         if not parent_entry:
             return None
@@ -2824,15 +2844,15 @@ class ICloudSyncEngine:
 
     def _remote_node_for_path(self, path):
         if path == "/" or path == "":
-            return self.api.drive.root
+            return self.drive.root
         entry = self.state.get_entry(path)
         if not entry or not entry["remote_drivewsid"]:
             return None
         return self._node_from_entry(entry)
 
     def _refresh_node_by_id(self, remote_drivewsid, remote_shareid=None):
-        data = self.api.drive.get_node_data(remote_drivewsid, remote_shareid)
-        return DriveNode(self.api.drive, data)
+        data = self.drive.get_node_data(remote_drivewsid, remote_shareid)
+        return DriveNode(self.drive, data)
 
     def _node_from_entry(self, entry):
         data = {
@@ -2845,7 +2865,7 @@ class ICloudSyncEngine:
             "type": entry.get("type", "file").upper(),
             "name": os.path.basename(entry["path"].rstrip("/")) or "root",
         }
-        return DriveNode(self.api.drive, data)
+        return DriveNode(self.drive, data)
 
     def _node_to_meta(self, node, path):
         data = node.data

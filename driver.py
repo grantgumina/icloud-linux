@@ -544,6 +544,33 @@ class SyncState:
             ).fetchall()
         return [self._decode_entry(dict(row)) for row in rows]
 
+    def list_moved_out(self, folder):
+        """Return what iCloud still has in the deleted *folder*, but was moved out of it here."""
+        prefix = (folder["synced_path"] or folder["path"]).rstrip("/") + "/"
+        with self.lock:
+            rows = self.conn.execute(
+                """
+                SELECT * FROM entries
+                WHERE dirty = 1 AND tombstone = 0 AND remote_drivewsid IS NOT NULL AND substr(synced_path, 1, ?) = ?
+                ORDER BY LENGTH(path), path
+                """,
+                (len(prefix), prefix),
+            ).fetchall()
+        return [self._decode_entry(dict(row)) for row in rows]
+
+    def get_entry_by_synced_path(self, synced_path, other_than=None):
+        """Return the entry of the item that iCloud has at *synced_path*, if it isn't the item *other_than*."""
+        with self.lock:
+            row = self.conn.execute(
+                """
+                SELECT * FROM entries
+                WHERE synced_path = ? AND remote_drivewsid IS NOT NULL AND remote_drivewsid IS NOT ?
+                LIMIT 1
+                """,
+                (synced_path, other_than),
+            ).fetchone()
+        return self._decode_entry(row_to_dict(row))
+
     def has_unsynced_descendants(self, path):
         """Return True if anything below *path* has local changes not yet uploaded.
 
@@ -626,7 +653,7 @@ class SyncState:
                     mtime = COALESCE(?, mtime),
                     local_sha256 = COALESCE(?, local_sha256),
                     last_synced_at = ?,
-                    synced_path = path
+                    synced_path = ?
                 WHERE path = ?
                 """,
                 (
@@ -638,6 +665,7 @@ class SyncState:
                     remote_meta.get("mtime"),
                     local_sha256,
                     int(time.time()),
+                    self.remote_path(path),
                     path,
                 ),
             )
@@ -661,8 +689,7 @@ class SyncState:
         prefix = path.rstrip("/") + "/"
         with self.lock:
             root = self.get_entry(path)
-            in_root = (root["synced_path"] or path) if root and root["remote_drivewsid"] else None
-            self.set_aside_deletes(path, in_root)
+            self.set_aside_deletes(path, root if root and root["remote_drivewsid"] else None)
             self.conn.execute(
                 "DELETE FROM entries WHERE path = ? OR substr(path, 1, ?) = ?",
                 (path, len(prefix), prefix),
@@ -715,13 +742,33 @@ class SyncState:
                     self.clear_remote_identity(entry["path"])
             return [entry["path"] for entry in kept]
 
+    def deleted_with(self, folder):
+        """Return a function that tells if iCloud deletes an item when it is sent the delete of *folder*.
+
+        Not if iCloud has it elsewhere, or in a folder that was moved out of
+        *folder* here: that move is sent first, and takes the item along.
+        """
+        inside = (folder["synced_path"] or folder["path"]).rstrip("/") + "/"
+        moved_out = tuple(
+            entry["synced_path"] + "/"
+            for entry in self.list_moved_out(folder)
+            if not entry["path"].startswith(folder["path"] + "/")
+        )
+
+        def is_deleted(entry):
+            synced_path = entry["synced_path"] or entry["path"]
+            return synced_path.startswith(inside) and not synced_path.startswith(moved_out)
+
+        return is_deleted
+
     def set_aside_deletes(self, path, except_in=None):
         """Free *path*, and every path below it, of deletes that iCloud has yet to get.
 
-        Leaves those of *except_in*, a path on iCloud, and of what is in it there.
+        Leaves the delete of *except_in*, a folder, and those of what iCloud deletes with it.
         """
         prefix = path.rstrip("/") + "/"
         with self.lock, self.conn:
+            deleted_too = self.deleted_with(except_in) if except_in else None
             for entry in self.conn.execute(
                 """
                 SELECT rowid, path, synced_path, remote_drivewsid FROM entries
@@ -730,7 +777,7 @@ class SyncState:
                 (path, len(prefix), prefix),
             ).fetchall():
                 synced_path = entry["synced_path"] or entry["path"]
-                if except_in and (synced_path + "/").startswith(except_in + "/"):
+                if except_in and (entry["path"] == except_in["path"] or deleted_too(entry)):
                     continue
                 if not entry["remote_drivewsid"]:
                     self.conn.execute("DELETE FROM entries WHERE rowid = ?", (entry["rowid"],))
@@ -798,28 +845,35 @@ class SyncState:
             if update_synced:
                 self.note_remote_moved(newpath, oldpath, newpath)
 
-    def mark_synced_subtree(self, path, remote_drivewsid=None):
-        """Record that iCloud has the folder *remote_drivewsid* at *path* now.
+    def remote_path(self, path):
+        """Return where iCloud has an item that is in the right folder there.
 
-        It may have been renamed again or deleted since that was sent. What was
-        moved into it, deleted in it or added to it has its own changes to send.
+        That isn't *path* while its folder, or one further up, is yet to be moved.
+        """
+        parent = self.get_entry(os.path.dirname(path))
+        if not parent or not parent["synced_path"]:
+            return path
+        return parent["synced_path"] + "/" + os.path.basename(path)
+
+    def mark_synced_subtree(self, path, remote_drivewsid):
+        """Record that the folder *remote_drivewsid*, sent as *path*, has nothing more to send.
+
+        It may have been renamed again or deleted since. What was moved into it,
+        deleted in it or added to it has its own changes to send.
         """
         prefix = path.rstrip("/") + "/"
-        with self.lock:
-            entry = self.get_entry_by_remote_id(remote_drivewsid) if remote_drivewsid else self.get_entry(path)
-            if entry is None:
-                return
-            if entry["synced_path"] and entry["synced_path"] != path:
-                self.note_remote_moved(entry["path"], entry["synced_path"], path)
+        with self.lock, self.conn:
             self.conn.execute(
-                "UPDATE entries SET dirty = 0, synced_path = path WHERE path = ? AND path = ? AND tombstone = 0",
-                (entry["path"], path),
+                """
+                UPDATE entries SET dirty = 0, synced_path = COALESCE(synced_path, ?)
+                WHERE path = ? AND remote_drivewsid = ? AND tombstone = 0
+                """,
+                (self.remote_path(path), path, remote_drivewsid),
             )
             self.conn.execute(
                 "UPDATE entries SET last_synced_at = ? WHERE path = ? OR substr(path, 1, ?) = ?",
                 (int(time.time()), path, len(prefix), prefix),
             )
-            self.conn.commit()
 
     def detach_subtree_as_conflict(self, oldpath, newpath):
         entries = self._fetch_subtree(oldpath)
@@ -861,7 +915,7 @@ class SyncState:
         with self.lock, self.conn:
             rows = self.conn.execute(
                 """
-                SELECT path, synced_path, dirty FROM entries
+                SELECT path, synced_path FROM entries
                 WHERE substr(synced_path, 1, ?) = ?
                 ORDER BY LENGTH(path)
                 """,
@@ -869,14 +923,9 @@ class SyncState:
             ).fetchall()
             moved = {path}
             for row in rows:
-                parent = os.path.dirname(row["path"])
-                # Another folder may have the old name by now. What isn't out of
-                # place belongs to that one, unless it is yet to be moved there.
-                if (
-                    parent in moved
-                    or row["path"] != row["synced_path"]
-                    or (row["dirty"] and not self._in_place(parent))
-                ):
+                # Another folder may have the old name by now, and what is in
+                # place belongs to that one.
+                if os.path.dirname(row["path"]) in moved or not self.is_in_place(row["path"], row["synced_path"]):
                     moved.add(row["path"])
             self.conn.execute("UPDATE entries SET synced_path = ? WHERE path = ? AND synced_path = ?", (new, path, old))
             self.conn.executemany(
@@ -884,10 +933,13 @@ class SyncState:
                 [(new.rstrip("/"), len(prefix), row["path"]) for row in rows if row["path"] in moved],
             )
 
-    def _in_place(self, path):
-        """Return True if iCloud has the folder *path* just where it is here."""
-        entry = self.get_entry(path)
-        return bool(entry and entry["remote_drivewsid"] and not entry["dirty"] and entry["synced_path"] == path)
+    def is_in_place(self, path, synced_path):
+        """Return True if an item that iCloud has at *synced_path* is in the right folder there for *path*."""
+        parent, name = os.path.split(path)
+        if parent == "/":
+            return synced_path == path
+        folder = self.get_entry(parent)
+        return bool(folder and folder["remote_drivewsid"] and synced_path == "%s/%s" % (folder["synced_path"], name))
 
     REMOTE_IDENTITY = ("remote_drivewsid", "remote_docwsid", "remote_etag", "remote_zone", "remote_shareid")
 
@@ -1748,7 +1800,7 @@ class ICloudSyncEngine:
                     # A crawl already running can't know the new item id, and
                     # must not take that for a remote deletion.
                     "last_synced_at": int(time.time()) if replaced else fresh.get("last_synced_at"),
-                    "synced_path": path,
+                    "synced_path": fresh["synced_path"],
                 }
             )
 
@@ -2100,7 +2152,16 @@ class ICloudSyncEngine:
         def synced_since(entry):
             return (entry.get("last_synced_at") or 0) >= crawl_started_at
 
+        def in_skipped_dir():
+            parent = os.path.dirname(meta["path"])
+            while parent != "/" and parent not in skipped_dirs:
+                parent = os.path.dirname(parent)
+            return parent != "/"
+
         if existing is not None:
+            if existing["synced_path"] != meta["path"] and in_skipped_dir():
+                # It is known to be elsewhere, and the folder listed here has been moved too.
+                return "parent-moved"
             if not existing["dirty"] and existing["path"] != meta["path"] and synced_since(existing):
                 return "moved"
             if (
@@ -3040,7 +3101,13 @@ class ICloudSyncEngine:
             if self.auth_expired_since is not None:
                 self._log_sync("dirty-scan-paused", level=logging.DEBUG, path=entry["path"])
                 return
-            self._sync_tombstone(entry)
+            if entry["remote_drivewsid"]:
+                # Something sent before it may have moved it, or deleted it too.
+                entry = self.state.get_entry_by_remote_id(entry["remote_drivewsid"])
+                if entry is None:
+                    continue
+            if self._empty_deleted_folder(entry):
+                self._sync_tombstone(entry)
 
         for entry in regular:
             if self.auth_expired_since is not None:
@@ -3055,28 +3122,58 @@ class ICloudSyncEngine:
                 self._sync_file(fresh)
 
     def _moves_first(self, entries):
-        """Put moved files before others, each after the one that has its new name on iCloud.
+        """Put what was moved before others, each after the one that has its new name on iCloud.
 
         A name that is still taken makes iCloud add a number to the new one.
         """
         moved = {
             entry["synced_path"]: entry
             for entry in entries
-            if entry["type"] == "file"
-            and entry["remote_drivewsid"]
-            and entry["synced_path"]
-            and entry["synced_path"] != entry["path"]
+            if entry["remote_drivewsid"] and entry["synced_path"] and entry["synced_path"] != entry["path"]
         }
         ordered, waiting = [], dict(moved)
         while waiting:
             ready = [old for old, entry in waiting.items() if entry["path"] not in waiting]
-            # Files that swapped names have no right order.
+            # Items that swapped names have no right order.
             for old in ready or [next(iter(waiting))]:
                 ordered.append(waiting.pop(old))
         moved_paths = {entry["path"] for entry in ordered}
-        folders = [entry for entry in entries if entry["type"] == "folder"]
-        others = [entry for entry in entries if entry["type"] != "folder" and entry["path"] not in moved_paths]
-        return folders + ordered + others
+        return ordered + [entry for entry in entries if entry["path"] not in moved_paths]
+
+    def _empty_deleted_folder(self, folder):
+        """Send the moves of what was moved out of a deleted *folder*, which would go to iCloud's trash with it.
+
+        Returns False if something is still in it, so that it can't be deleted yet.
+        """
+        if not folder["tombstone"] or not self._is_directory_type(folder["type"]):
+            return True
+        moved_out = self.state.list_moved_out(folder)
+        if not moved_out:
+            return True
+        path = folder["synced_path"]
+        user = self.state.get_entry(path)
+        if user and not user["tombstone"]:
+            # The name is in use again here, maybe by the folder they were
+            # moved to, and that can't be created while this one has it.
+            try:
+                self._rename_aside(folder)
+            except Exception as exc:
+                self._note_api_error(exc, "delete", path)
+                self.logger.error("Failed emptying %s on iCloud to delete it: %s", path, exc)
+                return False
+        for entry in moved_out:
+            if self.auth_expired_since is not None:
+                return False
+            # One sent before it may have been the folder it is in.
+            entry = self.state.get_entry_by_remote_id(entry["remote_drivewsid"])
+            if not entry or not entry["dirty"] or entry["tombstone"] or not self._entry_allowed_to_sync(entry):
+                continue
+            if self._is_directory_type(entry["type"]):
+                self._sync_directory(entry)
+            else:
+                self._sync_file(entry)
+        folder = self.state.get_entry_by_remote_id(folder["remote_drivewsid"])
+        return folder is None or not self.state.list_moved_out(folder)
 
     def _delete_undone(self, entry):
         """Say whether the item that *entry* was to delete has been restored since."""
@@ -3161,7 +3258,7 @@ class ICloudSyncEngine:
         if parent_node is None:
             self._note_upload_blocked(entry["path"])
             return
-        entry = self._moved_with_parent(entry)
+        entry = self._read_again(entry)  # It may have moved on iCloud with its parent.
 
         try:
             self._log_sync(
@@ -3171,6 +3268,7 @@ class ICloudSyncEngine:
                 synced_path=entry.get("synced_path"),
             )
             if not entry["remote_drivewsid"]:
+                self._free_name(self.state.remote_path(entry["path"]))
                 parent_node.mkdir(os.path.basename(entry["path"]))
                 meta = self._refresh_child_meta(os.path.dirname(entry["path"]) or "/", os.path.basename(entry["path"]))
                 # iCloud creates nothing if the name is taken. A folder made
@@ -3182,16 +3280,15 @@ class ICloudSyncEngine:
                 self._log_sync("directory-create-complete", path=entry["path"])
                 return
 
-            if entry["synced_path"] and entry["synced_path"] != entry["path"]:
-                self._sync_move_or_rename(entry)
+            self._sync_move_or_rename(entry)
             self.state.mark_synced_subtree(entry["path"], entry["remote_drivewsid"])
             self._log_sync("directory-sync-complete", path=entry["path"])
         except Exception as exc:
             self._note_api_error(exc, "folder", entry["path"])
             self.logger.error("Failed syncing directory %s: %s", entry["path"], exc)
 
-    def _moved_with_parent(self, entry):
-        """Read *entry* again: sending the move of its parent may have moved it on iCloud as well."""
+    def _read_again(self, entry):
+        """Return *entry* with what was recorded for it since it was read."""
         current = self.state.get_entry(entry["path"])
         return current if current and current["remote_drivewsid"] == entry["remote_drivewsid"] else entry
 
@@ -3204,7 +3301,7 @@ class ICloudSyncEngine:
         if parent_node is None:
             self._note_upload_blocked(entry["path"])
             return
-        entry = self._moved_with_parent(entry)
+        entry = self._read_again(entry)  # It may have moved on iCloud with its parent.
 
         try:
             self._log_sync(
@@ -3223,9 +3320,9 @@ class ICloudSyncEngine:
 
             self.ensure_local_file(entry["path"])
 
-            if entry["remote_drivewsid"] and entry["synced_path"] and entry["synced_path"] != entry["path"]:
+            if entry["remote_drivewsid"]:
                 self._sync_move_or_rename(entry)
-                entry = self.state.get_entry(entry["path"])
+                entry = self._read_again(entry)
 
             current = self._current_version(parent_node, entry)
             if current is not None and self._changed_elsewhere(entry, current):
@@ -3367,12 +3464,23 @@ class ICloudSyncEngine:
 
     def _sync_move_or_rename(self, entry):
         synced_path = entry["synced_path"]
-        if not synced_path:
+        target_path = self.state.remote_path(entry["path"])
+        if not synced_path or synced_path == target_path:
             return
-        old_parent = os.path.dirname(synced_path) or "/"
-        new_parent = os.path.dirname(entry["path"]) or "/"
-        old_name = os.path.basename(synced_path)
-        new_name = os.path.basename(entry["path"])
+        self._free_name(target_path, entry["remote_drivewsid"])
+        old_parent, old_name = os.path.split(synced_path)
+        new_parent, new_name = os.path.split(target_path)
+        if (
+            old_parent != new_parent
+            and old_name != new_name
+            and self.state.get_entry_by_synced_path(new_parent.rstrip("/") + "/" + old_name, entry["remote_drivewsid"])
+        ):
+            # It is moved before it gets its new name, and the old one is taken there.
+            self._rename_aside(entry)
+            current = self.state.get_entry_by_remote_id(entry["remote_drivewsid"])
+            entry = {**entry, "synced_path": current["synced_path"], "remote_etag": current["remote_etag"]}
+            synced_path = entry["synced_path"]
+            old_name = os.path.basename(synced_path)
 
         self._log_sync("move-start", path=synced_path, target_path=entry["path"])
         node = self._node_from_entry(entry)
@@ -3380,9 +3488,10 @@ class ICloudSyncEngine:
         # that changed, leave it: the next check makes it a conflict and keeps both.
         insist = self._is_directory_type(entry["type"])
         if old_parent != new_parent:
-            destination = self._remote_node_for_path(new_parent)
+            local_parent = os.path.dirname(entry["path"])
+            destination = self._remote_node_for_path(local_parent)
             if destination is None:
-                raise RuntimeError(f"Remote parent not available for {new_parent}")
+                raise RuntimeError(f"Remote parent not available for {local_parent}")
             if self._send_change(
                 node,
                 "move",
@@ -3402,10 +3511,39 @@ class ICloudSyncEngine:
         if old_name != new_name:
             if self._send_change(node, "rename", lambda: node.rename(new_name), insist=insist):
                 self.state.set_remote_etag(entry["remote_drivewsid"], node.data["etag"])
-            self._note_moved(entry["remote_drivewsid"], synced_path, entry["path"])
+            self._note_moved(entry["remote_drivewsid"], synced_path, target_path)
         self._log_sync("move-complete", path=entry["synced_path"], target_path=entry["path"])
 
+    def _free_name(self, path, remote_drivewsid=None):
+        """Make way on iCloud for an item that is about to get the name *path*, or raise.
+
+        While another item has that name, iCloud would add a number to it.
+        """
+        holder = self.state.get_entry_by_synced_path(path, other_than=remote_drivewsid)
+        if holder is None:
+            return
+        if holder["tombstone"] or not holder["dirty"]:
+            raise RuntimeError("iCloud still has another item with that name")
+        # That one is to be moved too, but maybe into this one, or to where this one is now.
+        self._rename_aside(holder)
+
+    def _rename_aside(self, entry):
+        """Give an item that is to be moved or deleted another name on iCloud until then."""
+        synced_path = entry["synced_path"]
+        is_folder = self._is_directory_type(entry["type"])
+        base, extension = (synced_path, "") if is_folder else os.path.splitext(synced_path)
+        new_path = "%s (replaced %s)%s" % (base, time.strftime("%Y-%m-%d %H.%M.%S"), extension)
+        if not self._path_allowed(new_path):
+            raise RuntimeError("%s has to be renamed first, but that name is all that may be synced" % synced_path)
+        self._log_sync("rename-aside", path=synced_path, target_path=new_path)
+        node = self._node_from_entry(entry)
+        with self._syncing(new_path):
+            if self._send_change(node, "rename", lambda: node.rename(os.path.basename(new_path)), insist=is_folder):
+                self.state.set_remote_etag(entry["remote_drivewsid"], node.data["etag"])
+            self._note_moved(entry["remote_drivewsid"], synced_path, new_path)
+
     def _note_moved(self, remote_drivewsid, old, new):
+        self._note_listed(remote_drivewsid, time.time())  # Listings from before this are out of date.
         with self.state.lock:
             # It may have been renamed again here since that was sent.
             current = self.state.get_entry_by_remote_id(remote_drivewsid)
@@ -3599,12 +3737,6 @@ class ICloudFS(Fuse):
             self.logger.error("Error in local-only %s for %s: %s", operation, path, exc)
             return -errno.EIO
 
-    @staticmethod
-    def _was_inside(entry, folder):
-        """Say whether *entry* is inside *folder* on iCloud too, not only moved there locally."""
-        folder_path = (folder.get("synced_path") or folder["path"]).rstrip("/")
-        return (entry.get("synced_path") or entry["path"]).startswith(folder_path + "/")
-
     def _move_into_local_trash(self, oldpath, newpath):
         if not self._is_authenticated():
             return -errno.EACCES
@@ -3631,18 +3763,6 @@ class ICloudFS(Fuse):
                     self.logger.error("Failed downloading %s before trashing: %s", item["path"], exc)
                     return -errno.EIO
 
-        tombstones = []
-        if entry["remote_drivewsid"]:
-            tombstones.append(entry)
-        for item in subtree[1:]:
-            # Children normally go to iCloud's trash with their parent folder.
-            # A child moved in from elsewhere whose move has not synced yet
-            # still lives at its old remote location, so trash it separately.
-            # (remove_subtree() keeps the delete of one that was deleted.)
-            inside_root = entry["remote_drivewsid"] and self._was_inside(item, entry)
-            if item["remote_drivewsid"] and not inside_root and not item["tombstone"]:
-                tombstones.append(item)
-
         try:
             if self.mirror.exists(newpath):
                 self.mirror.remove_tree(newpath)
@@ -3650,6 +3770,16 @@ class ICloudFS(Fuse):
                 self.mirror.rename_path(oldpath, newpath)
                 # Read again: downloading recorded checksums.
                 subtree = self.state._fetch_subtree(normalize_icloud_path(oldpath))
+                tombstones = []
+                deleted_too = self.state.deleted_with(entry)
+                for item in subtree:
+                    # Children normally go to iCloud's trash with their parent folder.
+                    # A child moved in from elsewhere whose move has not synced yet
+                    # still lives at its old remote location, so trash it separately.
+                    # (remove_subtree() keeps the delete of one that was deleted.)
+                    item["deleted_with_folder"] = bool(entry["remote_drivewsid"] and deleted_too(item))
+                    if item["remote_drivewsid"] and not item["deleted_with_folder"] and not item["tombstone"]:
+                        tombstones.append(item)
                 self._remember_trashed(newpath, subtree)
                 self.state.remove_subtree(normalize_icloud_path(oldpath))
                 for item in tombstones:
@@ -3723,17 +3853,30 @@ class ICloudFS(Fuse):
 
         They were dropped when the folder was moved to the trash. The caller holds state.lock.
         """
-        folder = self.state.get_entry(root)
-        if not folder or not folder["remote_drivewsid"]:
-            return
         for entry in trashed:
+            if not entry["tombstone"]:
+                continue
+            synced_path = self._still_in_folder(entry, root, trashed)
             if (
-                entry["tombstone"]
-                and self._was_inside(entry, folder)
+                synced_path
                 and not self.state.get_entry(entry["path"])
                 and not self.state.get_entry_by_remote_id(entry["remote_drivewsid"])
             ):
-                self.state.upsert_entry(entry)
+                self.state.upsert_entry({**entry, "synced_path": synced_path})
+
+    def _still_in_folder(self, entry, root, trashed):
+        """Return where iCloud has *entry*, if it was to be deleted with the folder *root* and that is still there."""
+        before = next((item for item in trashed if item["path"] == root and not item["tombstone"]), None)
+        folder = self.state.get_entry(root)
+        if (
+            not entry["deleted_with_folder"]
+            or not before
+            or not folder
+            or folder["remote_drivewsid"] != before["remote_drivewsid"]
+        ):
+            return None
+        # It may have got another name meanwhile (see _rename_aside()).
+        return folder["synced_path"] + (entry["synced_path"] or entry["path"])[len(before["synced_path"] or root) :]
 
     def _track_restored(self, path, entry_type, stats, checksum, root, before):
         """Track one item restored from the trash to *root* or below. The caller holds state.lock.
@@ -3745,25 +3888,35 @@ class ICloudFS(Fuse):
             # The entry whose delete would have taken this one along: its own,
             # or its folder's (see _move_into_local_trash()).
             deleted = self.state.get_entry_by_remote_id(known["remote_drivewsid"])
-            folder, folder_now = before.get(root), self.state.get_entry(root)
             if deleted is None:
-                unsent = bool(
-                    folder and folder["remote_drivewsid"] and self._was_inside(known, folder)
-                    and folder_now and folder_now["remote_drivewsid"] == folder["remote_drivewsid"]
-                )
+                synced_path = self._still_in_folder(known, root, before.values())
+                unsent = synced_path is not None
+                if unsent:
+                    known = {**known, "synced_path": synced_path}
             else:
                 unsent = deleted["tombstone"]
                 if unsent:
                     self.state.remove_entry(deleted["path"])
+                    # iCloud may have it under another name meanwhile (see
+                    # _rename_aside()), or with the contents of a file that
+                    # took its place here and was deleted too.
+                    known = {
+                        **known,
+                        "synced_path": deleted["synced_path"],
+                        "remote_etag": deleted["remote_etag"],
+                        "local_sha256": deleted["local_sha256"],
+                    }
             if unsent:
                 # That delete never reached iCloud, so the item is still
                 # there, and it is what it was before.
                 self.state.set_aside_deletes(path)
+                # Not if its folder was deleted and created again, for example.
+                moved = not self.state.is_in_place(path, known["synced_path"])
                 self.state.upsert_entry(
                     {
                         **known,
                         "hydrated": True,
-                        "dirty": known["dirty"] or known["local_sha256"] != checksum,
+                        "dirty": known["dirty"] or known["local_sha256"] != checksum or moved,
                         "size": 0 if entry_type == "folder" else stats.st_size,
                         "mtime": int(stats.st_mtime),
                         "local_sha256": checksum,

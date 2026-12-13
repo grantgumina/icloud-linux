@@ -3818,6 +3818,9 @@ class ICloudFS(Fuse):
             return -errno.ENOENT
 
         subtree = self.state._fetch_subtree(normalize_icloud_path(oldpath))
+        for item in subtree:
+            if not item["tombstone"] and not self._mutation_allowed("unlink", item["path"]):
+                return -errno.EACCES
         # The local trash must hold real bytes so a restore never uploads an
         # empty placeholder. Download anything that is still remote-only.
         for item in subtree:

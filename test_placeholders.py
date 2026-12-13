@@ -116,6 +116,17 @@ class TrashingTests(PlaceholderTestCase):
         self.engine.ensure_local_file = download
         self.assert_everywhere({"/a": b"theirs, and longer"})
 
+    def test_folder_with_something_excluded_in_it_is_not_trashed(self):
+        self.have("/A/", "/A/x")
+        self.have_placeholders("/A/Big/", "/A/Big/y")
+        self.engine.exclude_paths = ["/A/Big"]
+        before = self.cloud.tree()
+        self.assertEqual(self.fs.rename("/A", self.TRASH + "/files/A"), -errno.EACCES)
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.cloud.tree(), before)
+        self.assertEqual(sorted(self.local()), sorted(before))
+        self.assertEqual(self.mirror.listdir(self.TRASH + "/files"), [])
+
 
 class ChangedElsewhereTests(PlaceholderTestCase):
     """A file that is renamed or touched here has no contents that could conflict with iCloud's."""

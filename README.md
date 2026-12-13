@@ -222,7 +222,8 @@ With this config:
 A stub shows a file's name, size and date. Opening one fails with `EACCES`,
 since its contents are never downloaded.
 
-For a rename or move, both the source and destination must be permitted.
+For a rename or move, both the source and destination must be permitted. A
+folder that has something excluded in it can't be renamed, moved or trashed.
 When you're ready to synchronize an excluded folder, remove it from
 `exclude_paths` and restart the service.
 

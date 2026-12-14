@@ -1677,7 +1677,7 @@ class PendingMoveTests(DesktopTestCase):
                     self.state.remove_subtree(path)
                     self.mirror.remove_tree(path)
 
-    def test_folder_moved_both_here_and_elsewhere_is_still_a_conflict(self):
+    def test_folder_moved_both_here_and_elsewhere_is_no_conflict(self):
         self._add_entry("/proj", "folder")
         self.fs.rename("/proj", "/mine")
         entry = self.state.get_entry("/mine")
@@ -1685,7 +1685,9 @@ class PendingMoveTests(DesktopTestCase):
 
         applied = self.engine._apply_listed(listed, int(time.time()) + 5)
 
-        self.assertEqual(applied["conflicts"], 1)
+        self.assertEqual(applied["conflicts"], 0)
+        entry = self.state.get_entry("/mine")
+        self.assertEqual((entry["synced_path"], entry["dirty"]), ("/theirs", 1))
 
     def test_file_moved_here_and_edited_elsewhere_is_still_a_conflict(self):
         self._add_entry("/a.txt")

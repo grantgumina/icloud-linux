@@ -345,7 +345,7 @@ class FolderThatCannotBeListedTests(OtherDeviceTestCase):
 
 
 class DeletedInConflictCopyTests(OtherDeviceTestCase):
-    """A folder that was renamed here and on another device had something in it that was deleted here."""
+    """A folder was renamed here to a name that another device has used, and something in it was deleted here."""
 
     def setUp(self):
         super().setUp()
@@ -354,7 +354,7 @@ class DeletedInConflictCopyTests(OtherDeviceTestCase):
     def test_deleted_in_it(self):
         self.rename("/D", "/C")
         self.remove("/C/E")
-        self.move_on_icloud("/D", "/Z")
+        self.cloud.add("/C", THEIRS)
         self.crawl()
         self.settle()
         conflict_copy = next(path for path in self.local() if path.startswith("/C.local-conflict"))
@@ -364,10 +364,39 @@ class DeletedInConflictCopyTests(OtherDeviceTestCase):
         self.rename("/M", "/D/E/M")
         self.rename("/D", "/C")
         self.trash("/C/E")
-        self.move_on_icloud("/D", "/Z")
+        self.cloud.add("/C", THEIRS)
         self.crawl()
         self.settle()
         self.assertFalse([path for path in self.local() if path.endswith(("/M", "/M/f"))])
+
+
+class RenamedTwiceTests(OtherDeviceTestCase):
+    """A folder was renamed or moved here and on another device: the name and place that it got here are kept."""
+
+    def test_before_the_next_check_or_after_it(self):
+        self.have("/X/", "/Y/")
+        for check_first in (True, False):
+            for mine in ("/mine", "/X/F"):
+                for theirs in ("/theirs", "/Y/F"):
+                    with self.subTest(check_first=check_first, mine=mine, theirs=theirs):
+                        self.have("/F/", "/F/a", "/F/sub/", "/F/sub/b", "/F/c")
+                        self.rename("/F", mine)
+                        self.write(mine + "/a", b"changed")
+                        self.remove(mine + "/c")
+                        self.move_on_icloud("/F", theirs)
+                        self.cloud.add(theirs + "/new", THEIRS)
+                        if check_first:
+                            self.assertEqual(self.crawl()["conflicts"], 0)
+                            self.settle()
+                            self.assertIn(mine, self.cloud.tree())
+                        else:
+                            self.settle()
+                        files = {path.rpartition("/")[2]: body for path, body in self.cloud.tree().items() if body}
+                        self.assertEqual(files, {"a": b"changed", "b": b"/F/sub/b", "new": THEIRS})
+                        self.assertNotIn("upload", [what for what, _path in self.cloud.log])
+                        for path in [path for path in self.local() if path.endswith(("/mine", "/theirs", "/F", "F2"))]:
+                            self.remove(path)
+                        self.settle()
 
 
 class WrongClockTests(OtherDeviceTestCase):

@@ -5,6 +5,7 @@ import os
 import runpy
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -248,16 +249,10 @@ class ChangedElsewhereTests(PlaceholderTestCase):
         self.rename("/A", "/B")
         self.rename("/moved", "/B/moved")
         self.cloud.change("/A", name="C")
-        self.check()
-        for _ in range(2):
-            self.engine.sync_dirty_entries()
-            self.crawl()
-        self.assertEqual(self.cloud.tree(), self.local())
-        copy = next(path for path in self.cloud.tree() if path.startswith("/B.local-conflict-"))
-        self.assertEqual(self.cloud.tree(), {
-            copy: None, copy + "/here": b"/A/here", copy + "/moved": b"/moved",
-            "/C": None, "/C/here": b"/A/here", "/C/there": b"/A/there",
-        })
+        self.engine._apply_remote_snapshot(self.engine._crawl_remote_snapshot(), crawl_started_at=int(time.time()) + 60)
+        self.assertFalse(self.is_downloaded("/B/there"))
+        self.assert_everywhere({"/B": None, "/B/here": b"/A/here", "/B/moved": b"/moved", "/B/there": b"/A/there"})
+        self.assertNotIn("upload", [what for what, _path in self.cloud.log])
 
     def test_moved_out_of_a_deleted_folder_and_changed_on_icloud(self):
         self.have_placeholders("/A/", "/A/x")

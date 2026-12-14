@@ -261,7 +261,7 @@ A file is uploaded once the program that writes it has closed it or has not writ
 
 If iCloud refuses a change, for example because the storage is full, it is sent again in the next upload pass, and then after 1, 2, 4 and so on up to 60 minutes. When iCloud answers that there were too many requests, uploads pause, or background downloads if it was one of those, for a minute at first and for up to half an hour if that goes on. What was refused that way, or ended with a network error, is sent again after everything else. `icloudctl sync` sends everything at once.
 
-If the file was changed on another device since the last check, both versions are kept: yours gets `.local-conflict-<time>` added to its name.
+If the file was changed on another device since the last check, both versions are kept: yours gets `.local-conflict-<time>` added to its name. If a file or folder was renamed or moved on both, the name and place that it got here are kept.
 
 If another device has used a name that you give to a file here, and that wasn't noticed yet, iCloud adds a number to the name of yours (`report 2.pdf`). The next check gives it that name here too, and adds the other file.
 

@@ -2993,13 +2993,19 @@ class ICloudSyncEngine:
             existing = self.state.get_entry(existing["path"])
         moved_there = False  # Only that: its changes here are still to be sent.
         if existing and existing["dirty"] and self._entry_conflicts(existing, meta):
-            is_file = not is_folder and not self._is_directory_type(existing["type"])
-            unchanged_there = is_file and self._same_contents(existing, meta)
+            was_folder = self._is_directory_type(existing["type"])
+            is_file = not is_folder and not was_folder
+            # What is in a folder has changes of its own.
+            unchanged_there = (is_file and self._same_contents(existing, meta)) or (
+                is_folder and was_folder and not existing["tombstone"]
+            )
             if unchanged_there or (is_file and not existing["tombstone"] and self._is_unchanged_here(existing)):
                 in_place = self.state.is_in_place(existing["path"], existing["synced_path"] or existing["path"])
                 if existing["synced_path"] == meta["path"] or not in_place or existing["tombstone"]:
                     # A name or folder that it got here is the one to keep, and so is a delete.
                     if unchanged_there:
+                        if is_folder:
+                            skipped_dirs.add(meta["path"])
                         self.state.note_remote_moved(existing["path"], existing["synced_path"], meta["path"])
                         self.state.set_remote_version(meta)
                     else:
@@ -3043,7 +3049,7 @@ class ICloudSyncEngine:
 
         if existing and moved_there:
             if existing["path"] != meta["path"]:
-                self._log_sync("remote-rename", path=existing["path"], target_path=meta["path"], entry_type="file")
+                self._log_sync("remote-rename", path=existing["path"], target_path=meta["path"], entry_type=meta["type"])
                 self._rename_like_icloud(existing["path"], meta["path"])
                 self._count_applied(applied, "changed", meta["path"])
             self.state.set_remote_version(meta)

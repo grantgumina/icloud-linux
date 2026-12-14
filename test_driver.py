@@ -1640,6 +1640,10 @@ class LocalDesktopTrashTests(DesktopTestCase):
 class PendingMoveTests(DesktopTestCase):
     """Moves and renames made here that iCloud refuses, or that a check overtakes."""
 
+    def setUp(self):
+        super().setUp()
+        self.engine._request_folders = lambda nodes: {}  # No folder was deleted.
+
     def _listed(self, *entries, **changes):
         meta = {}
         for entry in entries:

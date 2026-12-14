@@ -3,7 +3,7 @@
 import os
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_concurrent_changes
 
@@ -77,6 +77,95 @@ class MovedIntoDeletedFolderTests(OtherDeviceTestCase):
         self.crawl()
         self.assertEqual(self.local(), {"/Dir": None, "/Dir/y": b"/Dir/y", "/keep": b"/keep"})
         self.assert_contents()
+
+    def test_unsent_changes_in_it_are_kept(self):
+        self.trash("/Old")
+        self.write("/Dir/y", b"mine")
+        self.move_into_it()
+        self.crawl()
+        self.assert_contents(b"mine")
+
+
+class ChangesInDeletedFolderTests(OtherDeviceTestCase):
+    """Something is sent to a folder that another device has deleted, or the folder above it, or is deleting."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/P/", "/P/sub/", "/P/sub/x", "/P/sub/y", "/Work/", "/Work/a", "/Work/d/", "/Work/d/e", "/f")
+        self.engine.request_remote_refresh = Mock()
+
+    def each_change(self):
+        for change, kept in (
+            (lambda: self.write("/P/sub/new", b"mine"), {"/P": None, "/P/sub": None, "/P/sub/new": b"mine"}),
+            (lambda: self.write("/P/sub/x", b"mine"), {"/P": None, "/P/sub": None, "/P/sub/x": b"mine"}),
+            (lambda: self.fs.mkdir("/P/sub/New", 0o755), {"/P": None, "/P/sub": None, "/P/sub/New": None}),
+            (lambda: self.rename("/f", "/P/sub/f"), {"/P": None, "/P/sub": None, "/P/sub/f": b"/f"}),
+            (lambda: self.rename("/Work", "/P/sub/W"), {
+                "/P": None, "/P/sub": None, "/P/sub/W": None, "/P/sub/W/a": b"/Work/a",
+                "/P/sub/W/d": None, "/P/sub/W/d/e": b"/Work/d/e",
+            }),
+            (lambda: self.rename("/P/sub/x", "/x"), {"/x": b"/P/sub/x"}),
+        ):
+            with self.subTest(kept=kept):
+                yield change
+                self.settle()
+                tree = self.cloud.tree()
+                for path in list(tree):
+                    if path.startswith(("/Work", "/f")) and path not in kept:
+                        del tree[path]
+                self.assertEqual(tree, kept)
+                for path in list(self.local()):
+                    if path.count("/") == 1:
+                        self.remove(path)
+                self.settle()
+                self.have("/P/", "/P/sub/", "/P/sub/x", "/P/sub/y", "/Work/", "/Work/a", "/Work/d/", "/Work/d/e", "/f")
+                self.engine.request_remote_refresh.reset_mock()
+
+    def test_deleted_before(self):
+        for change in self.each_change():
+            change()
+            self.delete_on_icloud("/P")
+            self.cloud.log.clear()
+            for _ in range(3):
+                self.engine.sync_dirty_entries()
+            self.assertEqual(self.cloud.log, [])
+            self.engine.request_remote_refresh.assert_called_once_with()
+
+    def test_deleted_meanwhile(self):
+        for change in self.each_change():
+            change()
+            send = self.engine._send_entries
+
+            def delete_first(entries):
+                self.delete_on_icloud("/P")
+                send(entries)
+
+            with patch.object(self.engine, "_send_entries", delete_first):
+                self.engine.sync_dirty_entries()
+
+    def test_found_by_another_check(self):
+        for look in (lambda: self.engine._refresh_folders(["/P"]), self.engine.initial_scan):
+            with self.subTest(look=look):
+                self.write("/P/sub/new", b"mine")
+                send = self.engine._send_entries
+                with patch.object(self.engine, "_send_entries", lambda entries: (send(entries), look())):
+                    with patch.object(self.cloud, "send_file", self.delete_then_add):
+                        self.engine.sync_dirty_entries()
+                self.settle()
+                self.assertEqual(self.cloud.tree()["/P/sub/new"], b"mine")
+                self.remove("/P/sub/new")
+                self.settle()
+
+    def delete_then_add(self, *args, **kwargs):
+        self.delete_on_icloud("/P")
+        type(self.cloud).send_file(self.cloud, *args, **kwargs)
+
+    def test_sync_now(self):
+        self.write("/P/sub/new", b"mine")
+        self.delete_on_icloud("/P")
+        self.engine.listed_at.clear()  # That was long ago.
+        self.assertTrue(self.engine.run_manual_sync()["ok"])
+        self.assertEqual(self.cloud.tree()["/P/sub/new"], b"mine")
 
 
 class DeletedInConflictCopyTests(OtherDeviceTestCase):

@@ -26,6 +26,7 @@ class StaleCrawlTests(test_crawl_safety.EngineTestCase):
     def setUp(self):
         super().setUp()
         self.node = Mock()
+        self.node.move_to_trash.return_value = {"items": [{"status": "OK", "etag": "2"}]}
         self.engine._node_from_entry = Mock(return_value=self.node)
         self.engine._ensure_remote_parent = Mock(
             return_value=Mock(data={"zone": "zone", "drivewsid": ROOT_DRIVEWSID}, get_children=Mock(return_value=[]))

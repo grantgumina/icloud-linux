@@ -863,6 +863,15 @@ class ChangedDuringItsUploadTests(UploadTestCase):
         self.assert_everywhere({"/Trip": None, "/Trip/x": b"x"})
         self.assertEqual([what for what, path in self.cloud.log], ["mkdir", "rename", "upload"])
 
+    def test_new_folder_renamed_if_the_answer_has_no_status(self):
+        def create(parent, name):
+            type(self.cloud).create_folders(self.cloud, parent, name)
+            remote_id = self.cloud.find("/" + name)
+            return {"folders": [{"drivewsid": remote_id, "name": name, "etag": self.cloud.etag(remote_id)}]}
+
+        self.cloud.create_folders = create
+        self.test_new_folder_renamed()
+
     def test_new_folder_deleted(self):
         self.fs.mkdir("/New Folder", 0o755)
         self.during_the_upload(lambda: self.remove("/New Folder"))

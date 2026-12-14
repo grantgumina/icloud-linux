@@ -626,6 +626,16 @@ class ReusedNameTests(CloudTestCase):
         self.assertEqual(self.local(), {"/f": b"theirs"})
         self.assert_everywhere({"/f": b"theirs"})
 
+    def test_delete_without_an_answer_is_sent_again(self):
+        expected = self.cloud.tree()
+        for answer in ({}, {"items": []}, {"items": [{}]}):
+            with self.subTest(answer=answer):
+                self.have("/gone")
+                self.remove("/gone")
+                with patch.object(self.cloud, "move_items_to_trash", Mock(return_value=answer)):
+                    self.engine.sync_dirty_entries()
+                self.assert_everywhere(expected)
+
     def test_deleted_file_changed_elsewhere_comes_back_soon(self):
         self.remove("/f")
         self.cloud.change("/f", body=b"theirs")

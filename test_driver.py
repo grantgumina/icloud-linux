@@ -1172,6 +1172,7 @@ class LocalDesktopTrashTests(DesktopTestCase):
         self._add_entry("/a.txt")
         self.fs.rename("/a.txt", self.TRASH + "/files/a.txt")
         node = Mock()
+        node.move_to_trash.return_value = {"items": [{"status": "OK", "etag": "2"}]}
         self.engine._node_from_entry = Mock(return_value=node)
 
         self.engine.sync_dirty_entries()
@@ -1349,7 +1350,7 @@ class LocalDesktopTrashTests(DesktopTestCase):
 
         def node_for(entry):
             node = Mock(data={"drivewsid": entry["remote_drivewsid"]})
-            node.move_to_trash.side_effect = during
+            node.move_to_trash.side_effect = lambda: (during(), {"items": [{"status": "OK", "etag": "2"}]})[1]
             nodes.append(entry["path"])
             return node
 

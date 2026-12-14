@@ -4734,7 +4734,7 @@ class ICloudSyncEngine:
                     return
             items = answer.get("items") if isinstance(answer, dict) else None
             item = items[0] if items else {}
-            status = item.get("status") or "OK"
+            status = item.get("status") or ("OK" if item.get("etag") else "no answer")
             is_gone = item.get("parentId") == TRASH_PARENT_ID or not item.get("etag")
             if "name" in item:
                 node.data.pop("extension", None)  # It may have none now.
@@ -4866,7 +4866,9 @@ class ICloudSyncEngine:
                 answer = parent_node.mkdir(name)
                 self._note_api_ok(started)
                 folders = answer.get("folders") if isinstance(answer, dict) else None
-                created = bool(folders) and folders[0].get("status") == "OK"
+                folder = folders[0] if folders else {}
+                # It isn't known whether the answer has a status if iCloud does it.
+                created = folder.get("status") == "OK" or ("status" not in folder and "drivewsid" in folder)
                 requested_at = time.time()
                 meta = self._refresh_child_meta(parent_path, name, parent_node)
                 # iCloud creates nothing if the name is taken. A folder made

@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock
 
 import test_driver
-from driver import ROOT_DRIVEWSID, TRASH_PARENT_ID
+from driver import ROOT_DRIVEWSID, TRASH_PARENT_ID, is_desktop_trash_path
 from pyicloud.services.drive import DriveNode
 
 
@@ -345,6 +345,28 @@ class ReusedNameTests(CloudTestCase):
         self.state.conn.execute("DROP TRIGGER full")
         self.assertEqual(self.local(), before)
         self.assert_everywhere({"/B": None, "/B/x": b"/B/x", "/B/y": b"/B/y", "/f": b"/f"})
+
+    def test_trashing_or_undoing_that_cannot_be_recorded_is_undone(self):
+        def fails(action, *args):
+            before, entries = self.local(), self.state.list_entries()
+            self.state.conn.execute(
+                "CREATE TRIGGER full BEFORE INSERT ON pending_ops WHEN NEW.path LIKE '%B%' BEGIN SELECT RAISE(FAIL, 'disk full'); END"
+            )
+            self.assertEqual(self.fs.rename(*args), -errno.EIO)
+            self.state.conn.execute("DROP TRIGGER full")
+            self.assertEqual((self.local(), self.state.list_entries()), (before, entries))
+            action(args[0] if is_desktop_trash_path(args[1]) else args[1])
+
+        in_trash = self.TRASH + "/files/B"
+        self.write("/B/new", b"new")
+        self.rename("/f", "/B/f")  # Trashing the folder sends its delete and that of this file.
+        fails(self.trash, "/B", in_trash)
+        self.engine.sync_dirty_entries()
+        fails(self.undo, in_trash, "/B")
+        self.assert_everywhere({
+            "/A": None, "/A/old": b"/A/old", "/A/x": b"/A/x",
+            "/B": None, "/B/f": b"/f", "/B/new": b"new", "/B/x": b"/B/x", "/B/y": b"/B/y",
+        })
 
     def test_folder_created_again(self):
         for delete in self.deletes():
@@ -978,6 +1000,29 @@ class RenamedOverTests(CloudTestCase):
         self.assertEqual((self.mirror.listdir("/A"), self.mirror.read("/f", 10, 0)), (["old"], b"trashed"))
 
 
+class OneTransactionTests(CloudTestCase):
+    """Other programs wait while a folder changes, so that must not take a disk transaction for each file in it."""
+
+    def commits_for(self, action):
+        commits = []
+        real, self.state.conn = self.state.conn, Mock(wraps=self.state.conn)
+        self.state.conn.commit = lambda: commits.append(real.commit())
+        self.state.conn.__enter__ = lambda _: real.__enter__()
+        self.state.conn.__exit__ = lambda _, *error: commits.append(real.__exit__(*error))
+        try:
+            action()
+        finally:
+            self.state.conn = real
+        return len(commits)
+
+    def test_folder_with_many_files(self):
+        self.have("/A/", *["/A/%d" % number for number in range(30)])
+        self.assertLess(self.commits_for(lambda: self.trash("/A")), 5)
+        self.engine.sync_dirty_entries()
+        self.assertLess(self.commits_for(lambda: self.undo("/A")), 5)
+        self.assertLess(self.commits_for(lambda: self.engine._resolve_conflict(self.state.get_entry("/A"))), 5)
+
+
 class ManyDeletesTests(CloudTestCase):
     """A large folder is deleted and created again before the deletes are sent."""
 
@@ -996,8 +1041,6 @@ class ManyDeletesTests(CloudTestCase):
         connection = Mock(wraps=self.state.conn, execute=explain)
         real, self.state.conn = self.state.conn, connection
         self.addCleanup(setattr, self.state, "conn", real)
-        connection.__enter__ = lambda _: real.__enter__()
-        connection.__exit__ = lambda _, *error: real.__exit__(*error)
 
         self.fs.mkdir("/A", 0o755)
         self.write("/A/x", b"new")

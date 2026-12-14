@@ -987,14 +987,13 @@ class SyncState:
         """Move *oldpath*, and what is in it, to *newpath* as new items.
 
         A file that isn't downloaded can't be uploaded as a new one, so it
-        stays the iCloud item it is and is only moved.
+        stays the iCloud item it is and is only moved. Deletes that have yet
+        to be sent stay deletes.
         """
-        entries = self._fetch_subtree(oldpath)
-        if not entries:
-            return
         prefix = oldpath.rstrip("/") + "/"
         with self.lock:
-            for entry in entries:
+            self.set_aside_deletes(oldpath)
+            for entry in self._fetch_subtree(oldpath):
                 current = entry["path"]
                 suffix = "" if current == oldpath else current[len(prefix) :]
                 updated = newpath if not suffix else newpath.rstrip("/") + "/" + suffix

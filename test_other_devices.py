@@ -77,5 +77,31 @@ class MovedIntoDeletedFolderTests(OtherDeviceTestCase):
         self.assert_contents()
 
 
+class DeletedInConflictCopyTests(OtherDeviceTestCase):
+    """A folder that was renamed here and on another device had something in it that was deleted here."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/D/", "/D/keep", "/D/E/", "/D/E/x", "/M/", "/M/f")
+
+    def test_deleted_in_it(self):
+        self.rename("/D", "/C")
+        self.remove("/C/E")
+        self.move_on_icloud("/D", "/Z")
+        self.crawl()
+        self.settle()
+        conflict_copy = next(path for path in self.local() if path.startswith("/C.local-conflict"))
+        self.assertEqual(self.mirror.listdir(conflict_copy), ["keep"])
+
+    def test_moved_into_it_and_deleted(self):
+        self.rename("/M", "/D/E/M")
+        self.rename("/D", "/C")
+        self.trash("/C/E")
+        self.move_on_icloud("/D", "/Z")
+        self.crawl()
+        self.settle()
+        self.assertFalse([path for path in self.local() if path.endswith(("/M", "/M/f"))])
+
+
 if __name__ == "__main__":
     unittest.main()

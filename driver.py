@@ -439,9 +439,11 @@ class SyncState:
     # iCloud's can differ: its time is that of the upload, and the size of a
     # package isn't that of its download. Of other files, they are iCloud's.
 
-    # Queries for what is in a folder compare substr(path, 1, length) with the
-    # folder's name. LIKE would treat "_" and "%" in names as wildcards, and
-    # ignore case.
+    # Queries for what is in a folder ask for the paths in the range that
+    # _inside() gives, for which there is an index. LIKE would treat "_" and "%"
+    # in names as wildcards, and ignore case. A "+" before the name of a column
+    # keeps SQLite from using the index on dirty and tombstone instead: after
+    # deleting a large folder, it would go through all of that each time.
 
     # An entry with tombstone set is a delete that iCloud has yet to get. It is
     # sent by id, so when its path is used again, the entry gets a path that
@@ -498,6 +500,8 @@ class SyncState:
                     ON entries(parent_path);
                 CREATE INDEX IF NOT EXISTS idx_entries_dirty
                     ON entries(dirty, tombstone);
+                CREATE INDEX IF NOT EXISTS idx_entries_synced_path
+                    ON entries(synced_path);
                 CREATE TABLE IF NOT EXISTS pending_ops (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     op TEXT NOT NULL,
@@ -507,6 +511,10 @@ class SyncState:
                     retry_count INTEGER NOT NULL DEFAULT 0,
                     last_error TEXT
                 );
+                CREATE INDEX IF NOT EXISTS idx_pending_ops_path
+                    ON pending_ops(path);
+                CREATE INDEX IF NOT EXISTS idx_pending_ops_target_path
+                    ON pending_ops(target_path);
                 """
             )
             columns = {
@@ -519,6 +527,12 @@ class SyncState:
                 # The checksum of contents that were sent, until it is known that iCloud has them.
                 self.conn.execute("ALTER TABLE entries ADD COLUMN sent_sha256 TEXT")
             self.conn.commit()
+
+    @staticmethod
+    def _inside(folder):
+        """Return the range of the paths in *folder*: the first possible one, and the first one after them."""
+        prefix = folder.rstrip("/")
+        return prefix + "/", prefix + "0"  # "0" is the character after "/".
 
     def upsert_entry(self, entry):
         payload = {
@@ -631,15 +645,15 @@ class SyncState:
 
     def list_moved_out(self, folder):
         """Return what iCloud still has in the deleted *folder*, but was moved out of it here."""
-        prefix = (folder["synced_path"] or folder["path"]).rstrip("/") + "/"
         with self.lock:
             rows = self.conn.execute(
                 """
                 SELECT * FROM entries
-                WHERE dirty = 1 AND tombstone = 0 AND remote_drivewsid IS NOT NULL AND substr(synced_path, 1, ?) = ?
+                WHERE synced_path >= ? AND synced_path < ?
+                    AND +dirty = 1 AND +tombstone = 0 AND remote_drivewsid IS NOT NULL
                 ORDER BY LENGTH(path), path
                 """,
-                (len(prefix), prefix),
+                self._inside(folder["synced_path"] or folder["path"]),
             ).fetchall()
         return [self._decode_entry(dict(row)) for row in rows]
 
@@ -661,15 +675,10 @@ class SyncState:
 
         Local deletions (tombstones) don't count.
         """
-        prefix = path.rstrip("/") + "/"
         with self.lock:
             row = self.conn.execute(
-                """
-                SELECT 1 FROM entries
-                WHERE dirty = 1 AND tombstone = 0 AND substr(path, 1, ?) = ?
-                LIMIT 1
-                """,
-                (len(prefix), prefix),
+                "SELECT 1 FROM entries WHERE path >= ? AND path < ? AND +dirty = 1 AND +tombstone = 0 LIMIT 1",
+                self._inside(path),
             ).fetchone()
         return row is not None
 
@@ -793,20 +802,19 @@ class SyncState:
 
     def remove_subtree(self, path):
         """Forget *path* and what is below it, except deletes of items that are elsewhere on iCloud."""
-        prefix = path.rstrip("/") + "/"
         with self.lock:
             root = self.get_entry(path)
             self.set_aside_deletes(path, root if root and root["remote_drivewsid"] else None)
             self.conn.execute(
-                "DELETE FROM entries WHERE path = ? OR substr(path, 1, ?) = ?",
-                (path, len(prefix), prefix),
+                "DELETE FROM entries WHERE path = ? OR (path >= ? AND path < ?)",
+                (path, *self._inside(path)),
             )
             self.conn.execute(
                 """
                 DELETE FROM pending_ops
-                WHERE ? IN (path, target_path) OR ? IN (substr(path, 1, ?), substr(target_path, 1, ?))
+                WHERE path = ? OR target_path = ? OR (path >= ? AND path < ?) OR (target_path >= ? AND target_path < ?)
                 """,
-                (path, prefix, len(prefix), len(prefix)),
+                (path, path, *self._inside(path), *self._inside(path)),
             )
             self.conn.commit()
 
@@ -828,10 +836,9 @@ class SyncState:
             old_root = (current if remote_id else deleted)["synced_path"] or deleted["path"]
             if remote_id and with_contents:
                 # iCloud deleted what was in it too.
-                prefix = old_root + "/"
                 self.conn.execute(
-                    "DELETE FROM entries WHERE dirty = 1 AND tombstone = 1 AND substr(synced_path, 1, ?) = ?",
-                    (len(prefix), prefix),
+                    "DELETE FROM entries WHERE synced_path >= ? AND synced_path < ? AND +dirty = 1 AND +tombstone = 1",
+                    self._inside(old_root),
                 )
                 self.conn.commit()
             if current["tombstone"]:
@@ -873,15 +880,14 @@ class SyncState:
 
         Leaves the delete of *except_in*, a folder, and those of what iCloud deletes with it.
         """
-        prefix = path.rstrip("/") + "/"
         with self.lock, self.conn:
             deleted_too = self.deleted_with(except_in) if except_in else None
             for entry in self.conn.execute(
                 """
                 SELECT rowid, path, synced_path, remote_drivewsid FROM entries
-                WHERE dirty = 1 AND tombstone = 1 AND (path = ? OR substr(path, 1, ?) = ?)
+                WHERE (path = ? OR (path >= ? AND path < ?)) AND +dirty = 1 AND +tombstone = 1
                 """,
-                (path, len(prefix), prefix),
+                (path, *self._inside(path)),
             ).fetchall():
                 synced_path = entry["synced_path"] or entry["path"]
                 if except_in and (entry["path"] == except_in["path"] or deleted_too(entry)):
@@ -969,7 +975,6 @@ class SyncState:
         It may have been renamed again or deleted since. What was moved into it,
         deleted in it or added to it has its own changes to send.
         """
-        prefix = path.rstrip("/") + "/"
         with self.lock, self.conn:
             self.conn.execute(
                 """
@@ -979,8 +984,8 @@ class SyncState:
                 (self.remote_path(path), path, remote_drivewsid),
             )
             self.conn.execute(
-                "UPDATE entries SET last_synced_at = ? WHERE path = ? OR substr(path, 1, ?) = ?",
-                (int(time.time()), path, len(prefix), prefix),
+                "UPDATE entries SET last_synced_at = ? WHERE path = ? OR (path >= ? AND path < ?)",
+                (int(time.time()), path, *self._inside(path)),
             )
 
     def detach_subtree_as_conflict(self, oldpath, newpath):
@@ -1036,10 +1041,10 @@ class SyncState:
             rows = self.conn.execute(
                 """
                 SELECT path, synced_path FROM entries
-                WHERE substr(synced_path, 1, ?) = ?
+                WHERE synced_path >= ? AND synced_path < ?
                 ORDER BY LENGTH(path)
                 """,
-                (len(prefix), prefix),
+                self._inside(old),
             ).fetchall()
             moved = {path}
             for row in rows:
@@ -1165,15 +1170,14 @@ class SyncState:
             self.conn.commit()
 
     def _fetch_subtree(self, path):
-        prefix = path.rstrip("/") + "/"
         with self.lock:
             rows = self.conn.execute(
                 """
                 SELECT * FROM entries
-                WHERE path = ? OR substr(path, 1, ?) = ?
+                WHERE path = ? OR (path >= ? AND path < ?)
                 ORDER BY LENGTH(path) ASC, path ASC
                 """,
-                (path, len(prefix), prefix),
+                (path, *self._inside(path)),
             ).fetchall()
         return [self._decode_entry(dict(row)) for row in rows]
 

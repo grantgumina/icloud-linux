@@ -978,5 +978,35 @@ class RenamedOverTests(CloudTestCase):
         self.assertEqual((self.mirror.listdir("/A"), self.mirror.read("/f", 10, 0)), (["old"], b"trashed"))
 
 
+class ManyDeletesTests(CloudTestCase):
+    """A large folder is deleted and created again before the deletes are sent."""
+
+    def test_queries_do_not_go_through_all_of_them(self):
+        self.have("/A/", "/A/x", "/B/", "/B/y")
+        self.remove("/A")
+        scans = []
+        execute = self.state.conn.execute
+
+        def explain(query, arguments=()):
+            if "PRAGMA" not in query and "UPDATE pending_ops" not in query:
+                plan = execute("EXPLAIN QUERY PLAN " + query, arguments).fetchall()
+                scans.extend(query for step in plan if step[3].startswith("SCAN") or "idx_entries_dirty" in step[3])
+            return execute(query, arguments)
+
+        connection = Mock(wraps=self.state.conn, execute=explain)
+        real, self.state.conn = self.state.conn, connection
+        self.addCleanup(setattr, self.state, "conn", real)
+        connection.__enter__ = lambda _: real.__enter__()
+        connection.__exit__ = lambda _, *error: real.__exit__(*error)
+
+        self.fs.mkdir("/A", 0o755)
+        self.write("/A/x", b"new")
+        self.trash("/B")
+        for entry in self.state.list_entries():
+            if entry["tombstone"]:
+                self.state.finish_delete(entry)
+        self.assertEqual([query for query in scans if "ORDER BY path" not in query], [])
+
+
 if __name__ == "__main__":
     unittest.main()

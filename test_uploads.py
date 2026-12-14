@@ -715,7 +715,7 @@ class ThrottledTests(UploadTestCase):
         self.assertLess(refused.call_count, 40)
         self.let_pass()
         self.assertTrue(self.engine.run_manual_sync()["ok"], "Sync Now doesn't wait for the end of the pause")
-        self.assertEqual(self.engine.throttled_pause, 0)
+        self.assertEqual(self.engine.requests_pause.seconds, 0)
 
     def test_background_downloads(self):
         paths = ["/%d" % number for number in range(30)]
@@ -729,12 +729,45 @@ class ThrottledTests(UploadTestCase):
                 self.let_pass()
             return False
 
+        later = []
+        self.engine._schedule_download_with_delay = lambda path, delay: later.append((path, delay))
         with patch.object(self.engine.stop_event, "wait", wait):
             for path in paths:
                 self.engine._download_job(path)
-        self.assertEqual((waits, refused.call_count), ([60, 120, 240, 480], 4))
+            self.assertEqual((waits, refused.call_count), ([60, 120, 240, 480], 4))
+            self.assertEqual(later, [("/0", 60), ("/1", 120), ("/2", 240), ("/3", 480)])
+            for path, _delay in later:
+                self.engine._download_job(path)
+        self.assertEqual(refused.call_count, 4)
         self.assertEqual(self.state.list_unhydrated_paths(), [])
         self.assertEqual(self.engine.download_retry_attempts, {})
+
+    def test_one_file_that_is_always_throttled(self):
+        """It holds up neither other downloads nor uploads."""
+        self.have_placeholders("/bad", "/good")
+        self.write("/mine", b"mine")
+        get_file, bad = self.cloud.get_file, self.cloud.find("/bad")
+
+        def refuse_one(remote_id, *args, **kwargs):
+            if remote_id == bad:
+                raise PyiCloudAPIResponseException("no", 503)
+            return get_file(remote_id, *args, **kwargs)
+
+        def wait(seconds):
+            self.now += seconds
+            waits.append(seconds)
+            return len(waits) > 5
+
+        self.cloud.get_file = refuse_one
+        later, waits = [], []
+        self.engine._schedule_download_with_delay = lambda path, delay: later.append(path)
+        with patch.object(self.engine.stop_event, "wait", wait):
+            self.engine._download_job("/bad")
+            self.assertEqual(later, ["/bad"])
+            self.engine.sync_dirty_entries()
+            self.assertEqual(self.cloud.tree()["/mine"], b"mine")
+            self.engine._download_job("/good")
+            self.assertTrue(self.is_downloaded("/good"))
 
     def test_download_that_waits_ends_with_the_driver(self):
         self.have_placeholders("/a")

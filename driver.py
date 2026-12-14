@@ -2781,6 +2781,7 @@ class ICloudSyncEngine:
         if (
             uploaded
             and uploaded["dirty"]
+            and self._entry_allowed_to_sync(uploaded, warn=False)
             # Another device may have renamed or moved it since.
             and (existing or meta["path"] == (uploaded["synced_path"] or uploaded["path"]))
             # What is new here has an id that isn't known yet.

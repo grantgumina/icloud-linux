@@ -675,6 +675,17 @@ class MovedFileTests(OtherDeviceTestCase):
         self.assertEqual(tree.pop("/new"), b"theirs, and longer")
         self.assertIn(b"mine", tree.values())
 
+    def test_excluded_folder_left_after_an_upload_whose_answer_got_lost(self):
+        self.write("/A/x", b"mine")
+        with patch.object(self.cloud, "commit", Mock(side_effect=ConnectionError("lost"))):
+            self.engine.sync_dirty_entries()
+        self.engine.exclude_paths = ["/hidden"]
+        self.cloud.change("/A", name="hidden")
+        self.crawl()
+        self.move_on_icloud("/hidden/x", "/B/x")
+        self.crawl()
+        self.assertIn("/B/x", self.local())
+
     def test_moved_to_a_folder_that_was_deleted(self):
         self.write("/a", b"mine")
         self.move_on_icloud("/a", "/B/C/a")

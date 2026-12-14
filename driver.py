@@ -4,6 +4,7 @@ import atexit
 import datetime
 import errno
 import hashlib
+import io
 import json
 import logging
 import math
@@ -21,6 +22,7 @@ import uuid
 from contextlib import closing, contextmanager
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, wait as wait_for_futures
+from urllib.parse import urlsplit
 
 import fuse
 import pyicloud.exceptions
@@ -35,6 +37,8 @@ from pyicloud.exceptions import (
     PyiCloudFailedLoginException,
 )
 from pyicloud.services.drive import DriveNode
+from requests.adapters import HTTPAdapter
+from requests.exceptions import ConnectTimeout
 
 try:  # Both ship with pyicloud; classify_icloud_error() copes without them.
     import requests.exceptions as requests_exceptions
@@ -198,6 +202,47 @@ def _error_summary(exc, limit=200):
     for marker in ("{", "<"):
         text = text.split(marker, 1)[0]
     return text.rstrip(" :")[:limit] or type(exc).__name__
+
+
+class ICloudAdapter(HTTPAdapter):
+    """Sends pyicloud's requests, and doesn't wait for an answer forever.
+
+    Without a timeout, a connection that died silently, for example while the
+    computer was asleep, can block the thread that uses it until a restart.
+    """
+
+    # Seconds for connecting and for each wait for data, unless a request has its own.
+    TIMEOUT = (15, 60)
+    # While something is sent, the first one is for each piece of it.
+    UPLOAD_TIMEOUT = (300, 300)
+    # After failing to connect in time, how long further requests to that
+    # server fail at once, so that they don't each wait in turn.
+    UNREACHABLE_SECONDS = 10
+
+    def __init__(self):
+        super().__init__()
+        self.unreachable = {}  # {server: when connecting to it timed out (monotonic)}
+
+    def send(self, request, stream=False, timeout=None, **kwargs):
+        server = urlsplit(request.url).netloc
+        failed_at = self.unreachable.get(server)
+        if failed_at is not None and time.monotonic() - failed_at < self.UNREACHABLE_SECONDS:
+            raise ConnectTimeout(f"Could not connect to {server} a moment ago", request=request)
+        is_upload = request.headers.get("Content-Type", "").startswith("multipart/form-data")
+        if is_upload and isinstance(request.body, bytes):
+            # Bytes are sent in one piece, so a large file would have to be
+            # sent within the timeout. A file object is sent in small ones.
+            # In a copy, as the request may be sent again after a redirect.
+            request = request.copy()
+            request.body = io.BytesIO(request.body)
+        timeout = timeout or (self.UPLOAD_TIMEOUT if is_upload else self.TIMEOUT)
+        try:
+            response = super().send(request, stream=stream, timeout=timeout, **kwargs)
+        except ConnectTimeout:
+            self.unreachable[server] = time.monotonic()
+            raise
+        self.unreachable.pop(server, None)
+        return response
 
 
 class ReauthRequired(RuntimeError):
@@ -4803,6 +4848,7 @@ class ICloudFS(Fuse):
             self.api = PyiCloudService(username, password,
                                        cookie_directory=cookie_dir,
                                        authenticate=False)
+            self.api.session.mount("https://", ICloudAdapter())
             if _partition:
                 self.api._setup_endpoint = (
                     f"https://p{_partition}-setup.icloud.com/setup/ws/1"

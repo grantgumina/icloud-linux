@@ -326,5 +326,50 @@ class UntrackedTests(StartupTestCase):
         self.assert_everywhere({**self.expected, "/D/z": b"/D/z"})
 
 
+class ImpossibleEntryTests(StartupTestCase):
+    """An entry that can't be put in order, as older versions could leave, doesn't stop the start."""
+
+    def test_below_a_file(self):
+        self.have("/todo", "/to do/", "/to do/2026/", "/to do/2026/a", "/z")
+        self.mirror.remove_tree("/to do/2026")
+        for path in ("/to do/2026", "/to do/2026/a"):
+            self.state.conn.execute(
+                "UPDATE entries SET path = ?, parent_path = ? WHERE path = ?",
+                (path.replace("to do", "todo"), path.replace("to do", "todo").rsplit("/", 1)[0], path),
+            )
+        self.state.conn.commit()
+        self.mirror.remove_file("/z")
+        self.restart()
+        self.assertEqual([entry["path"] for entry in self.state.list_entries()], ["/to do", "/todo", "/z"])
+        self.assertEqual(self.mirror.stat_local("/z").st_size, 2)
+        self.assert_everywhere({
+            "/to do": None, "/to do/2026": None, "/to do/2026/a": b"/to do/2026/a", "/todo": b"/todo", "/z": b"/z",
+        })
+
+    def test_of_another_type(self):
+        self.have("/A/", "/b")
+        self.mirror.remove_dir("/A")
+        self.mirror.write("/A", b"the only copy", 0)
+        self.mirror.remove_file("/b")
+        self.mirror.ensure_dir("/b")
+        self.mirror.write("/b/x", b"x", 0)
+        self.restart()
+        self.assertEqual(self.mirror.read("/A", 100, 0), b"the only copy")
+        self.crawl()
+        local = self.local()
+        copies = sorted(path for path in local if ".local-conflict-" in path)
+        self.assert_everywhere({
+            "/A": None, "/b": b"/b", copies[0]: b"the only copy", copies[1]: None, copies[1] + "/x": b"x",
+        })
+
+    def test_full_disk_does_stop_it(self):
+        self.have("/A/")
+        self.mirror.remove_dir("/A")
+        with patch.object(self.mirror, "ensure_dir", side_effect=OSError(errno.ENOSPC, "full")):
+            with self.assertRaises(OSError):
+                self.engine._reconcile_persistent_cache()
+        self.assertTrue(self.state.get_entry("/A"))
+
+
 if __name__ == "__main__":
     unittest.main()

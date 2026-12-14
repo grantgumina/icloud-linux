@@ -1313,8 +1313,9 @@ class LocalMirror:
         return local
 
     def ensure_dir(self, path):
+        """Make the folder *path*, also where there is a file without contents, but not in place of any other file."""
         local = self.local_path(path)
-        if os.path.exists(local) and not os.path.isdir(local):
+        if os.path.isfile(local) and (not os.path.getsize(local) or self.has_only_zeros(path)):
             os.unlink(local)
         os.makedirs(local, exist_ok=True)
 
@@ -1894,44 +1895,58 @@ class ICloudSyncEngine:
     def _reconcile_persistent_cache(self):
         self._undo_unfinished_renames()
         self._forget_desktop_trash_entries()
-        entries = self.state.list_entries()
-        missing_files = 0
-        recreated_dirs = 0
-
-        for entry in entries:
-            path = entry["path"]
-            if entry["tombstone"]:
-                continue
-            if self._is_directory_type(entry["type"]):
-                if not self.mirror.is_dir(path):
-                    self.mirror.ensure_dir(path)
-                    recreated_dirs += 1
-                continue
-
-            exists = self.mirror.exists(path)
-            if not entry["remote_drivewsid"] and not (entry["hydrated"] and exists):
-                self.logger.warning("Forgetting %s: neither iCloud nor this computer has its contents", path)
-                if exists:
-                    self.mirror.remove_file(path)
-                self.state.remove_entry(path)
-                continue
-
-            if exists:
-                if entry["hydrated"]:
-                    self._check_downloaded_file(entry)
-                continue
-
-            missing_files += 1
-            self.mirror.materialize_placeholder(path, entry["size"], entry["mtime"])
-            self.state.upsert_entry({**entry, "hydrated": entry["size"] == 0})
-
+        made = self._for_each_entry(self._reconcile_entry)
         self.logger.info(
             "Persistent cache ready: %s entries, %s directories recreated, %s files queued for hydration",
-            len(entries),
-            recreated_dirs,
-            missing_files,
+            len(made),
+            made.count("folder"),
+            made.count("file"),
         )
-        self._report_untracked({entry["path"] for entry in entries})
+        self._report_untracked({entry["path"] for entry in self.state.list_entries()})
+
+    def _for_each_entry(self, action):
+        """Return what *action* returns for each entry. One that can't be put in order must not stop the start."""
+        results = []
+        for path in [entry["path"] for entry in self.state.list_entries()]:
+            entry = self.state.get_entry(path)
+            if entry is None:
+                continue
+            try:
+                results.append(action(entry))
+            except Exception as exc:
+                if self._affects_every_item(exc):
+                    raise
+                self.logger.warning("Could not compare %s with what is on this computer: %s", path, short_error(exc))
+                if isinstance(exc, (FileExistsError, NotADirectoryError, IsADirectoryError)):
+                    # It is below a file, or has the wrong type. If iCloud has it, the next check adds it again.
+                    self.state.remove_entry(path)
+        return results
+
+    def _reconcile_entry(self, entry):
+        """Bring the mirror in line with *entry*; return the type of what had to be made for that."""
+        path = entry["path"]
+        if entry["tombstone"]:
+            return None
+        if self._is_directory_type(entry["type"]):
+            if self.mirror.is_dir(path):
+                return None
+            self.mirror.ensure_dir(path)
+            return "folder"
+
+        exists = self.mirror.exists(path)
+        if not entry["remote_drivewsid"] and not (entry["hydrated"] and exists):
+            self.logger.warning("Forgetting %s: neither iCloud nor this computer has its contents", path)
+            if exists:
+                self.mirror.remove_file(path)
+            self.state.remove_entry(path)
+            return None
+        if exists:
+            if entry["hydrated"]:
+                self._check_downloaded_file(entry)
+            return None
+        self.mirror.materialize_placeholder(path, entry["size"], entry["mtime"])
+        self.state.upsert_entry({**entry, "hydrated": entry["size"] == 0})
+        return "file"
 
     def _check_downloaded_file(self, entry):
         """Find out at the start whether a file was changed while nobody recorded that."""

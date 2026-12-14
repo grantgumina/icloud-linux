@@ -756,6 +756,37 @@ class BothChangedTests(OtherDeviceTestCase):
             sync()
             self.assert_files({"/D/c": THEIRS, "/b": THEIRS})
 
+    def test_both_send_it_at_the_same_moment(self):
+        """Both looked at it before, and iCloud takes the last one. The other version isn't lost, either."""
+        commit = self.cloud.commit
+
+        def commit_both(command):
+            answer = commit(command)
+            self.change_on_icloud("/a", mtime=int(time.time()))
+            return answer
+
+        for sync in (self.crawl, lambda: self.engine._refresh_folders(["/"])):
+            with self.subTest(sync=sync):
+                self.write("/a", b"mine")
+                with patch.object(self.cloud, "commit", commit_both):
+                    self.engine.sync_dirty_entries()
+                sync()
+                self.settle()
+                copy = next(path for path in self.local() if path.startswith("/a.local-conflict"))
+                self.assert_files({"/a": THEIRS, copy: b"mine", "/b": b"/b"})
+                self.remove(copy)
+                self.settle()
+
+    def test_changed_there_after_it_was_sent(self):
+        """Only a version saved before that can be one that didn't know of it, if not long before."""
+        for seconds in (60, -3600):
+            with self.subTest(seconds=seconds):
+                self.write("/a", b"mine %d" % seconds)
+                self.engine.sync_dirty_entries()
+                self.change_on_icloud("/a", mtime=int(time.time()) + seconds)
+                self.crawl()
+                self.assert_files({"/a": THEIRS, "/b": b"/b"})
+
     def test_touched_here_and_changed_and_moved_there(self):
         for sync in self.each_order():
             self.assertEqual(self.fs.utime("/a", (1, 1)), 0)

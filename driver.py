@@ -1607,6 +1607,10 @@ class ICloudSyncEngine:
     # It isn't uploaded until then either, as it may be half a file, unless
     # that goes on for longer than this.
     WRITING_LIMIT_SECONDS = 600
+    # How long to remember which files were sent, to notice that another device
+    # replaced one without knowing of it, and how long before it can have saved that.
+    REPLACED_MEMORY_SECONDS = 24 * 3600
+    OVERLAP_SECONDS = 300
     # How long to remember when items were listed or retired, beyond the start
     # of the latest crawl: longer than any folder refresh takes.
     LISTING_MEMORY_SECONDS = 600
@@ -1707,6 +1711,8 @@ class ICloudSyncEngine:
         # of what was sent since it was last checked that neither that file nor
         # a folder above it was deleted. Protected by state.lock.
         self.sent_unchecked = {}
+        # {iCloud id: (version, when iCloud had it)} of files that got new contents from here.
+        self.replaced_at = {}
         # {iCloud id: (how often, when to ask again (monotonic))} of folders that
         # iCloud gave no answer about when it was asked whether they were deleted.
         self.unanswered = {}
@@ -3035,6 +3041,9 @@ class ICloudSyncEngine:
 
         if existing and existing["dirty"] and not moved_there:
             return
+        if existing and not is_folder and not existing["dirty"] and self._is_overwritten(existing, meta):
+            applied["conflicts"] += self._resolve_conflict(existing)
+            existing = None
 
         if existing is None or existing["path"] != meta["path"]:
             occupant = self.state.get_entry(meta["path"])
@@ -4982,10 +4991,37 @@ class ICloudSyncEngine:
             with self.state.lock:
                 self.state.set_sent_checksum(sent["path"], checksum)
             meta = self._commit(parent_node, entry, contents)
+            if entry["remote_drivewsid"]:
+                self._note_replaced(meta)
             self._record_sent(entry, sent, place, meta, time.time(), checksum=checksum, version=version)
             self._log_sync("file-sync-complete", path=entry["path"], size=meta.get("size"))
         except Exception as exc:
             self._note_not_sent(entry, "Failed syncing file %s: %s", exc)
+
+    def _note_replaced(self, meta):
+        """Remember that iCloud has new contents of a file from here by now."""
+        now = time.time()
+        with self.state.lock:
+            self.replaced_at = {
+                **{key: value for key, value in self.replaced_at.items() if now - value[1] < self.REPLACED_MEMORY_SECONDS},
+                meta["remote_drivewsid"]: (contents_version(meta["remote_etag"]), now),
+            }
+
+    def _is_overwritten(self, entry, meta):
+        """Say whether what was sent for a file was replaced on iCloud by *meta*, which was saved without knowing of it.
+
+        iCloud takes new contents for whatever it has by then. If two computers
+        send the same file at the same moment, both look at it before, but the
+        last one wins. The other finds out here: that version was saved
+        before its own had reached iCloud.
+        """
+        version, replaced_at = self.replaced_at.get(meta["remote_drivewsid"], (None, 0))
+        return (
+            version == contents_version(entry["remote_etag"])
+            and bool(entry["hydrated"])
+            and self._remote_file_changed(entry, meta)
+            and replaced_at - self.OVERLAP_SECONDS <= meta["mtime"] <= replaced_at + 1
+        )
 
     def _is_settled(self, entry):
         """Record that *entry* has nothing more to send if it was only renamed, moved or touched; say whether that is so.

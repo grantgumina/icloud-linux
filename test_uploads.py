@@ -175,6 +175,24 @@ class CheckedJustBeforeItIsReplacedTests(UploadTestCase):
         self.assertNotIn(b"mine", [item.get("body") for item in self.cloud.items.values()])
         self.assert_everywhere({"/A": None, "/A/B": None, "/A/B/a": b"mine"})
 
+    def test_folder_of_a_new_file_deleted(self):
+        expected = {}
+        for top, deleted in (("/A", "/A/sub"), ("/B", "/B")):
+            with self.subTest(deleted=deleted):
+                self.have(top + "/", top + "/sub/")
+                self.write(top + "/sub/new", b"mine")
+                self.while_contents_are_sent(lambda: self.delete_on_icloud(deleted))
+                self.assertNotIn(("upload", TRASH_PARENT_ID), [(what, path.split("/")[0]) for what, path in self.cloud.log])
+                expected.update({top: None, top + "/sub": None, top + "/sub/new": b"mine"})
+                self.assert_everywhere(expected)
+
+    def test_folder_of_a_new_file_found_deleted_by_a_check(self):
+        self.have("/A/")
+        self.write("/A/new", b"mine")
+        self.while_contents_are_sent(lambda: (self.delete_on_icloud("/A"), self.crawl()))
+        self.assertNotIn(b"mine", [item.get("body") for item in self.cloud.items.values()])
+        self.assert_everywhere({"/A": None, "/A/new": b"mine"})
+
     def test_moved(self):
         self.have("/A/", "/a")
         self.write("/a", b"mine")
@@ -218,7 +236,8 @@ class RequestsTests(UploadTestCase):
             self.requests(lambda: self.write("/D/a", b"new")), [check, *upload, check, "documents", check]
         )
         self.assertEqual(
-            self.requests(lambda: self.write("/D/new", b"new")), [check, "get_node_data", *upload, "documents", check]
+            self.requests(lambda: self.write("/D/new", b"new")),
+            [check, "get_node_data", *upload, check, "documents", check],
         )
         self.assertEqual(self.requests(lambda: self.remove("/D/a")), [check, "move_items_to_trash"])
 

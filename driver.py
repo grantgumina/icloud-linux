@@ -4802,8 +4802,11 @@ class ICloudSyncEngine:
                 zone = entry["remote_zone"] or parent_node.data["zone"]
                 document_id, data = self._send_contents(stream, zone)
             self._note_api_ok(upload_started)
-            # Sending them can take minutes, and iCloud replaces whatever it has by now.
-            if entry["remote_drivewsid"] and not self._can_replace(entry, sent, place):
+            # Sending them can take minutes. iCloud replaces whatever it has by now,
+            # and adds files to folders that were deleted.
+            if not entry["remote_drivewsid"]:
+                self._check_still_there(parent_node)
+            elif not self._can_replace(entry, sent, place):
                 return
             with self.state.lock:
                 self.state.set_sent_checksum(sent["path"], checksum)
@@ -4918,6 +4921,15 @@ class ICloudSyncEngine:
         The next crawl finds that too, and has it created again for what is new in it.
         """
         if self._answer_says_gone(folder_node.data):
+            raise KeyError("its folder was deleted on iCloud")
+
+    def _check_still_there(self, folder_node):
+        """Like _check_not_deleted(), but ask iCloud for that, also about the folders above it."""
+        remote_id = folder_node.data["drivewsid"]
+        if remote_id == ROOT_DRIVEWSID:
+            return
+        folder = self.state.get_entry_by_remote_id(remote_id)  # None if a check found it deleted.
+        if folder is None or self._current_item(folder) is None:
             raise KeyError("its folder was deleted on iCloud")
 
     def _changed_elsewhere(self, entry, current, place):

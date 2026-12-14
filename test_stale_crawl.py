@@ -3,6 +3,7 @@ import time
 from unittest.mock import Mock
 
 import test_crawl_safety
+from driver import ROOT_DRIVEWSID
 
 
 def meta(path, remote_id, entry_type="file", size=3, etag="etag-1"):
@@ -27,7 +28,7 @@ class StaleCrawlTests(test_crawl_safety.EngineTestCase):
         self.node = Mock()
         self.engine._node_from_entry = Mock(return_value=self.node)
         self.engine._ensure_remote_parent = Mock(
-            return_value=Mock(data={"zone": "zone"}, get_children=Mock(return_value=[]))
+            return_value=Mock(data={"zone": "zone", "drivewsid": ROOT_DRIVEWSID}, get_children=Mock(return_value=[]))
         )
 
     def apply(self, *metas, started=None):

@@ -353,6 +353,10 @@ class IgnoreIcdrsWarning(logging.Filter):
         return "ICDRS is not disabled; requestWebAccessState=" not in record.getMessage()
 
 
+# What remote_stamp has in place of the size of a file if a listing doesn't give it.
+NO_SIZE = "?"
+
+
 def parse_remote_time(value):
     if not value:
         return int(time.time())
@@ -394,6 +398,14 @@ def is_placeholder(entry):
     only renamed or touched. It must not be read, kept or uploaded like that.
     """
     return entry["type"] == "file" and not entry["hydrated"] and not entry["tombstone"]
+
+
+def is_empty_there(item):
+    """Say whether a file that isn't downloaded, or one in a listing, is empty on iCloud.
+
+    If a listing doesn't say how large it is, that shows in its remote_stamp.
+    """
+    return not item["size"] and not (item.get("remote_stamp") or "").startswith(NO_SIZE)
 
 
 def contents_version(etag):
@@ -469,7 +481,8 @@ class SyncState:
     # mirror, so that the start can tell if it was changed without reading it.
     # iCloud's can differ: its time is that of the upload, and the size of a
     # package isn't that of its download. Of other files, they are iCloud's.
-    # remote_stamp has the size and time that iCloud has of any file.
+    # remote_stamp has the size and time that iCloud has of any file, also if it
+    # doesn't give a size: then the size of one that isn't downloaded is 0.
     #
     # The local_sha256 of a file that iCloud has is that of the contents it has
     # there, in the version that remote_etag stands for. It is unset as soon as
@@ -2087,7 +2100,7 @@ class ICloudSyncEngine:
                 self._check_downloaded_file(entry)
             return None
         self.mirror.materialize_placeholder(path, entry["size"], entry["mtime"])
-        self.state.upsert_entry({**entry, "hydrated": entry["size"] == 0})
+        self.state.upsert_entry({**entry, "hydrated": is_empty_there(entry)})
         return "file"
 
     def _check_downloaded_file(self, entry):
@@ -2206,6 +2219,24 @@ class ICloudSyncEngine:
             self.folder_lookups[path] = (time.monotonic(), listed_at, found)
         return listed_at, found
 
+    @staticmethod
+    def _contents(node, size):
+        """Yield the contents that iCloud has of a file; *size* is None if iCloud didn't list any."""
+        if size is not None and not int(size):
+            # iCloud refuses to send nothing, and pyicloud asks for what iCloud only says of folders then.
+            return
+        try:
+            response = node.open(stream=True)
+        except Exception as exc:
+            if size is None and _error_status_code(exc) == 400:
+                return  # That is how it refuses to send nothing.
+            raise
+        with closing(response):
+            # pyicloud reads the body itself for application/json responses
+            # (to look for Apple error payloads), which drains response.raw.
+            # iter_content() replays already-read content and decodes gzip.
+            yield from response.iter_content(IO_CHUNK_SIZE)
+
     def _download(self, entry):
         """Download the file *entry*, and keep that unless it was deleted, replaced or changed meanwhile."""
         path = entry["path"]
@@ -2227,20 +2258,12 @@ class ICloudSyncEngine:
                 entry.get("size"),
             )
             request_started = time.monotonic()
-            node = self._node_from_entry(entry)
-            if not entry["size"]:
-                # iCloud refuses to send nothing, and pyicloud asks for what iCloud only says of folders then.
-                tmp_path = self.mirror.write_temporary([])
-            else:
-                with closing(node.open(stream=True)) as response:
-                    # pyicloud reads the body itself for application/json responses
-                    # (to look for Apple error payloads), which drains response.raw.
-                    # iter_content() replays already-read content and decodes gzip.
-                    tmp_path = self.mirror.write_temporary(response.iter_content(IO_CHUNK_SIZE))
+            size = entry["size"] if entry["size"] or is_empty_there(entry) else None
+            tmp_path = self.mirror.write_temporary(self._contents(self._node_from_entry(entry), size))
         try:
             size = os.path.getsize(tmp_path)
             checksum = sha256_file(tmp_path)
-            if entry["size"]:
+            if not is_empty_there(entry):
                 self._note_api_ok(request_started, self.downloads_pause)
             with self.state.lock:
                 current = self.state.get_entry(path)
@@ -3247,7 +3270,7 @@ class ICloudSyncEngine:
         is_folder = self._is_directory_type(meta["type"])
         if is_folder:
             self.mirror.ensure_dir(local_path)
-        hydrated = is_folder or meta["size"] == 0
+        hydrated = is_folder or is_empty_there(meta)
         self.state.upsert_entry(
             {
                 **meta,
@@ -3272,7 +3295,7 @@ class ICloudSyncEngine:
         """Return True if *meta* describes another version of a file than *entry*."""
         if not self._same_contents(entry, meta):
             return True
-        if entry["size"] or not meta["size"]:
+        if entry["size"] or is_empty_there(meta) or not (meta["size"] or is_empty_there(entry)):
             return False
         # Older versions left empty files where there was something to download.
         return self.empty_downloads.get(meta["remote_drivewsid"]) != contents_version(meta["remote_etag"])
@@ -3332,7 +3355,7 @@ class ICloudSyncEngine:
                 new_etag=meta.get("remote_etag"),
                 size=meta.get("size"),
             )
-            hydrated = meta["size"] == 0
+            hydrated = is_empty_there(meta)
         # With warmup_mode: lazy, a file is only downloaded when it is first opened.
         wanted = self.warmup_mode == "background" or bool(entry and entry["hydrated"])
         if not should_replace and self._already_recorded(entry, meta):
@@ -3389,12 +3412,12 @@ class ICloudSyncEngine:
                 "path": path,
                 "parent_path": entry["parent_path"],
                 "synced_path": meta["path"],
-                "hydrated": meta["size"] == 0,
+                "hydrated": is_empty_there(meta),
                 "local_sha256": None,
             }
         )
         self.mirror.materialize_placeholder(path, meta["size"], meta["mtime"])
-        if meta["size"] and (entry["hydrated"] or self.warmup_mode == "background"):
+        if not is_empty_there(meta) and (entry["hydrated"] or self.warmup_mode == "background"):
             self._schedule_download(path)
 
     def _resolve_conflict(self, entry):
@@ -4387,7 +4410,7 @@ class ICloudSyncEngine:
             return None
         if remote_id in in_trash or item.get("parentId") in in_trash:
             raise KeyError("its folder was deleted on iCloud")
-        return DriveNode(self.drive, {**self._node_from_entry(entry).data, **item})
+        return DriveNode(self.drive, {**self._node_from_entry(entry).data, "size": None, **item})
 
     def _ask_if_deleted(self, nodes, ask_again):
         """Like _ask(), but leave out folders that iCloud gives no answer about, however it fails.
@@ -4717,7 +4740,7 @@ class ICloudSyncEngine:
                 or (not is_folder and os.path.splitext(name)[1] and node.name != name and "extension" not in item)
             ):
                 node.data.pop("extension", None)
-                node.data.update({"name": name, **self._ask([node])[entry["remote_drivewsid"]]})
+                node.data.update({"name": name, "size": None, **self._ask([node])[entry["remote_drivewsid"]]})
             if status == "OK":
                 self._note_api_ok(started)
                 return
@@ -5131,10 +5154,7 @@ class ICloudSyncEngine:
 
     def _remote_checksum(self, node):
         """Return the checksum of a file's contents on iCloud, which have to be downloaded for that."""
-        if not int(node.data.get("size") or 0):
-            return sha256_chunks([])
-        with closing(node.open(stream=True)) as response:
-            return sha256_chunks(response.iter_content(IO_CHUNK_SIZE))
+        return sha256_chunks(self._contents(node, node.data.get("size")))
 
     def _send_contents(self, stream, zone):
         """Send the contents of a file, which changes nothing yet; return what _commit() needs."""
@@ -5382,7 +5402,8 @@ class ICloudSyncEngine:
             "zone": entry.get("remote_zone"),
             "shareID": entry.get("remote_shareid"),
             "owner": {"ownerRecordName": entry.get("remote_owner")},
-            "size": int(entry.get("size", 0) or 0),
+            # pyicloud would send no request for one of which it is told that it is empty.
+            "size": None if not entry.get("size") and not is_empty_there(entry) else int(entry.get("size") or 0),
             "type": entry.get("type", "file").upper(),
             "name": os.path.basename(entry["path"].rstrip("/")) or "root",
         }
@@ -5393,8 +5414,9 @@ class ICloudSyncEngine:
         node_type = data.get("type", "FILE").lower()
         size, stamp, modified_at = 0, None, data.get("dateModified")
         if not self._is_directory_type(node_type):
-            size = int(data.get("size", 0) or 0)
-            stamp = f"{size} {modified_at}" if modified_at else None
+            size = int(data.get("size") or 0)
+            known_size = NO_SIZE if data.get("size") is None else size
+            stamp = f"{known_size} {modified_at}" if modified_at or data.get("size") is None else None
         return {
             "path": path,
             "type": node_type,

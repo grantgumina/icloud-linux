@@ -45,6 +45,24 @@ class ReadingTests(PlaceholderTestCase):
         self.assertEqual(self.read("/b"), b"/b")
         self.assert_everywhere({"/b": b"/b", "/c": b"/a"})
 
+    def test_listed_without_a_size(self):
+        """That doesn't mean that it is empty."""
+        for path, body in (("/a", b"contents"), ("/empty", b"")):
+            with self.subTest(path=path):
+                self.cloud.without_size.add(self.cloud.add(path, body))
+                self.check()
+                self.assertFalse(self.is_downloaded(path))
+                self.assertEqual(self.check()["changed"], 0)
+                self.assertEqual(self.read(path), body)
+                self.assertEqual(self.check()["changed"], 0)
+                # Older versions took it for empty.
+                self.mirror.write_atomic_bytes(path, b"")
+                self.state.upsert_entry({**self.state.get_entry(path), "size": 0, "remote_stamp": None})
+                self.check()
+                self.assertEqual(self.read(path), body)
+                self.write(path, b"mine, " + body)
+        self.assert_everywhere({"/a": b"mine, contents", "/empty": b"mine, "})
+
     def test_emptied_on_icloud(self):
         """iCloud doesn't send the contents of an empty file, and pyicloud asks for something else that it refuses."""
         self.have("/a")

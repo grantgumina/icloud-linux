@@ -42,6 +42,7 @@ class FakeICloud:
         self.serial = itertools.count(1)
         self.token = 0  # The cookie has another one after each answer.
         self.tokens = set()  # Those that uploads began with.
+        self.without_size = set()  # Ids of files that listings give no size of. Nobody has tried that with packages.
         self.clock = itertools.count(1767225600)  # When other devices save something; 2026-01-01.
 
     def add(self, path, body=None):
@@ -120,6 +121,8 @@ class FakeICloud:
                 data.update(name=base, extension=extension[1:])
             modified = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(item["mtime"]))
             data.update(size=len(item["body"]), dateModified=modified)
+            if remote_id in self.without_size:
+                del data["size"]
         return data
 
     def etag(self, remote_id):

@@ -267,7 +267,7 @@ If another device has used a name that you give to a file here, and that wasn't 
 
 ## Deleting Files And The Trash
 
-Deletes made through the mount (`rm`, Shift+Delete, or "Move to Trash" in a file manager) are sent to iCloud Drive's **Recently Deleted**, the same place deletes from a Mac or iCloud.com go. They can be recovered there for about 30 days. If a folder's name was used again before its delete was sent, for example by a folder you moved some of its contents to, you may find it there as `name (replaced <date>)`.
+Deletes made through the mount (`rm`, Shift+Delete, or "Move to Trash" in a file manager) are sent to iCloud Drive's **Recently Deleted**, the same place deletes from a Mac or iCloud.com go. They can be recovered there for about 30 days. What another device has added to a folder goes there with it, also if that wasn't noticed here yet. If a folder's name was used again before its delete was sent, for example by a folder you moved some of its contents to, you may find it there as `name (replaced <date>)`.
 
 File managers such as GNOME Files, Dolphin and Thunar keep their trash in a `.Trash-<uid>` (or `.Trash`) folder at the top of the mount. That folder is **local-only**:
 

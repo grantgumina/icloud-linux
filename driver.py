@@ -1908,7 +1908,10 @@ class ICloudSyncEngine:
             return None  # That is a placeholder or a download of this very file.
         if is_new and self.mirror.is_dir(path) and self._is_directory_type(meta["type"]):
             return None
-        return self.track_untracked(path)
+        tracked = self.track_untracked(path)
+        if tracked is None:
+            self.mirror.remove_file(path)  # Only a placeholder, but a folder can't be renamed over it.
+        return tracked
 
     def _reconcile_persistent_cache(self):
         self._undo_unfinished_renames()

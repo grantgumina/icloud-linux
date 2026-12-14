@@ -503,6 +503,17 @@ class UnfinishedFolderRenameTests(StartupTestCase):
         self.change_on_icloud("/New/b")
         self.assert_everywhere({"/New": None, "/New/a": b"/Old/a", "/New/b": b"theirs, and longer", "/Old": None})
 
+    def test_placeholder_with_the_new_name(self):
+        """The program was killed while it removed a file that wasn't downloaded."""
+        self.have("/Old/", "/Old/a")
+        self.have_placeholders("/New")
+        with patch.object(self.mirror, "remove_tree", side_effect=SystemExit), self.assertRaises(SystemExit):
+            del self.cloud.items[self.cloud.find("/New")]
+            self.cloud.items[self.cloud.find("/Old")].update(name="New", structure=2)
+            self.crawl()
+        self.restart()
+        self.assert_everywhere({"/New": None, "/New/a": b"/Old/a"})
+
     def test_untracked_folder_with_the_new_name(self):
         self.have("/Old/", "/Old/a")
         self.mirror.write("/New/a", b"the only copy", 0)

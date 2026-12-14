@@ -9,6 +9,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+import sync
 import test_concurrent_changes
 from driver import TRASH_PARENT_ID, SyncState
 from pyicloud.exceptions import PyiCloudAPIResponseException
@@ -655,7 +656,7 @@ class RetryTests(UploadTestCase):
         def time_out(parent, node, stream):
             if stream.name == "big":
                 raise ConnectionError("timed out")
-            upload(parent, node, stream)
+            return upload(parent, node, stream)
 
         for path in ("/big", "/other", "/z"):
             self.write(path, path.encode())
@@ -770,6 +771,62 @@ class ThrottledTests(UploadTestCase):
             for path in paths:
                 self.assertEqual(self.read(path), THEIRS if path in paths[:10] else -errno.EIO)
         self.assertLessEqual(listed.call_count, 2)
+
+
+class UnfinishedFileTests(UploadTestCase):
+    """A file isn't sent while a program is still writing it."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = time.monotonic()
+        clock = patch("driver.time.monotonic", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def sent_while_written(self, seconds, every=20):
+        """Add to the file that often, with an upload pass after each time; return how often it was sent."""
+        self.cloud.log.clear()
+        for _ in range(seconds // every):
+            self.now += every
+            self.assertEqual(self.fs.write("/big", b"x" * 10, self.mirror.stat_local("/big").st_size), 10)
+            self.engine.sync_dirty_entries()
+        return len(self.cloud.log)
+
+    def test_copied_for_minutes(self):
+        self.assertEqual(self.fs.create("/big", os.O_CREAT | os.O_WRONLY), 0)
+        self.write("/other", b"other")
+        self.assertEqual(self.sent_while_written(300), 1)
+        self.assertEqual(self.cloud.tree(), {"/other": b"other"})
+        self.assertEqual(self.fs.release("/big", os.O_WRONLY), 0)
+        self.assert_everywhere({"/big": b"x" * 150, "/other": b"other"})
+
+    def test_close_that_is_not_seen(self):
+        self.assertEqual(self.fs.create("/big", os.O_CREAT | os.O_WRONLY), 0)
+        self.assertEqual(self.sent_while_written(100), 0)
+        self.now += 60
+        self.assert_everywhere({"/big": b"x" * 50})
+
+    def test_written_all_the_time(self):
+        self.have("/big")
+        self.assertIn(self.sent_while_written(3600), range(4, 8))
+
+    def test_moved_out_of_a_deleted_folder(self):
+        self.have("/A/", "/A/big")
+        self.rename("/A/big", "/big")
+        self.assertEqual(self.sent_while_written(20), 0)
+        self.remove("/A")
+        self.assertEqual(self.sent_while_written(20), 0)
+        self.assertEqual(self.fs.release("/big", os.O_WRONLY), 0)
+        self.assert_everywhere({"/big": b"/A/big" + b"x" * 20})
+
+    def test_sync_now(self):
+        self.assertEqual(self.fs.create("/big", os.O_CREAT | os.O_WRONLY), 0)
+        self.sent_while_written(20)
+        result = self.engine.run_manual_sync()
+        self.assertEqual((result["ok"], result["uploads_remaining"], result["files_being_written"]), (False, 1, 1))
+        self.assertEqual(
+            sync.failure_reasons(result), ["1 file is still being written by a program and will be uploaded after that"]
+        )
 
 
 if __name__ == "__main__":

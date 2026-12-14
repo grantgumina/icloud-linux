@@ -1511,6 +1511,9 @@ class ICloudSyncEngine:
     # A file that was written this recently, and not closed since, is left alone
     # when iCloud has another version. Not every close can be seen.
     WRITING_SECONDS = 60
+    # It isn't uploaded until then either, as it may be half a file, unless
+    # that goes on for longer than this.
+    WRITING_LIMIT_SECONDS = 600
     # How long to remember when items were listed or retired, beyond the start
     # of the latest crawl: longer than any folder refresh takes.
     LISTING_MEMORY_SECONDS = 600
@@ -1628,7 +1631,7 @@ class ICloudSyncEngine:
         self.failed_uploads = {}
         self.upload_pass = 0  # Counts them.
         self.upload_pass_stopped = False
-        # {path: when a program last wrote to it (monotonic)}, until it closes the file.
+        # {path: when a program first and last wrote to it since it was sent (monotonic)}, until it closes the file.
         self.writing = {}
         # Folders to re-list: {path: when last opened}, {path: when last listed}
         # (both monotonic), and those waiting for their first listing.
@@ -3536,6 +3539,7 @@ class ICloudSyncEngine:
             uploads_remaining = self._manual_upload_pass()
             if isinstance(uploads_remaining, str):
                 error, uploads_remaining = uploads_remaining, self._count_pending_uploads()
+        files_being_written = sum(self._is_unfinished(entry["path"]) for entry in self.state.list_dirty_entries())
         folders_failed = crawl.get("folders_failed") or 0
         ok = refresh_ok and uploads_remaining == 0 and error is None
         advice = None
@@ -3548,6 +3552,7 @@ class ICloudSyncEngine:
             ok=ok,
             refresh_ok=refresh_ok,
             uploads_remaining=uploads_remaining,
+            files_being_written=files_being_written or None,
             folders_failed=folders_failed,
             error=error,
         )
@@ -3558,6 +3563,8 @@ class ICloudSyncEngine:
             "folders_failed": folders_failed,
             "error": error,
         }
+        if files_being_written:
+            result["files_being_written"] = files_being_written
         if advice:
             result["advice"] = advice
         return result
@@ -4105,6 +4112,7 @@ class ICloudSyncEngine:
         self.upload_pass += 1
         keys = {self._upload_key(entry) for entry in entries}
         self.failed_uploads = {key: failed for key, failed in self.failed_uploads.items() if key in keys}
+        entries = [entry for entry in entries if entry["tombstone"] or not self._is_unfinished(entry["path"])]
         ready = [entry for entry in entries if not self._is_waiting(entry)]
         if not ready:  # There are no others to go first.
             for failed in self.failed_uploads.values():
@@ -4175,7 +4183,9 @@ class ICloudSyncEngine:
         return current is not None and not current["tombstone"]
 
     def note_written(self, path):
-        self.writing[path] = time.monotonic()
+        now = time.monotonic()
+        first, last = self.writing.get(path, (now, now))
+        self.writing[path] = (first if now - last < self.WRITING_SECONDS else now, now)
 
     def note_closed(self, path):
         self.writing.pop(path, None)
@@ -4191,7 +4201,13 @@ class ICloudSyncEngine:
         If another version took the place of one now, the rest would end up in that.
         """
         since = time.monotonic() - self.WRITING_SECONDS
-        return [path for path, written in list(self.writing.items()) if written > since]
+        return [path for path, (_first, last) in list(self.writing.items()) if last > since]
+
+    def _is_unfinished(self, path):
+        """Say whether a program is in the middle of writing a file that should be complete soon."""
+        now = time.monotonic()
+        first, last = self.writing.get(path, (0, 0))
+        return now - last < self.WRITING_SECONDS and now - first < self.WRITING_LIMIT_SECONDS
 
     def _paths_being_sent(self):
         """Return the paths of what is being uploaded, moved or deleted now: as it is sent, and where it is by now."""
@@ -4340,6 +4356,10 @@ class ICloudSyncEngine:
         return current if current and current["remote_drivewsid"] == entry["remote_drivewsid"] else entry
 
     def _sync_file(self, entry):
+        if self._is_unfinished(entry["path"]):
+            return
+        if entry["path"] in self.writing:
+            self.writing[entry["path"]] = (time.monotonic(), time.monotonic())
         with self._syncing(entry["path"], entry["remote_drivewsid"]) as sent:
             self._sync_file_now(entry, sent)
 

@@ -193,7 +193,7 @@ class ChangedElsewhereTests(PlaceholderTestCase):
             return Mock(iter_content=lambda size: iter([old]))
 
         self.cloud.get_file = change_first
-        self.engine.sync_dirty_entries()
+        self.engine.ensure_local_file("/b")
         self.engine.sync_dirty_entries()
         self.crawl()
         self.assertIn(b"theirs, and longer", self.cloud.tree().values())

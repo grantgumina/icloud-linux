@@ -356,7 +356,7 @@ class RequestsTests(UploadTestCase):
         return sent
 
     def test_no_more_than_needed(self):
-        self.have("/D/", "/D/a", "/D/b")
+        self.have("/D/", "/D/a", "/D/b", "/E/")
         upload, check = ["_get_upload_contentws_url", "content"], "retrieveItemDetails"
         self.assertEqual(
             self.requests(lambda: self.write("/D/a", b"new")), [check, *upload, check, "documents", check]
@@ -365,6 +365,14 @@ class RequestsTests(UploadTestCase):
             self.requests(lambda: self.write("/D/new", b"new")),
             [check, "get_node_data", *upload, check, "documents", check],
         )
+        self.assertEqual(
+            self.requests(lambda: self.rename("/D/new", "/D/renamed")), [check, check, "rename_items", check]
+        )
+        self.assertEqual(
+            self.requests(lambda: self.rename("/D/b", "/E/c")),
+            [check, check, "move_nodes_to_node", "rename_items", check],
+        )
+        self.assertEqual(self.requests(lambda: self.fs.utime("/E/c", (1, 1))), [check])
         self.assertEqual(self.requests(lambda: self.remove("/D/a")), [check, "move_items_to_trash"])
 
     def test_answer_is_recorded_like_a_listing(self):
@@ -519,6 +527,31 @@ class SentMoveTests(UploadTestCase):
         self.assert_everywhere({
             "/dest": None, "/dest/g.txt": THEIRS, "/proj": None, "/proj/a.txt": b"/proj/a.txt",
         })
+
+    def test_only_renamed_or_moved(self):
+        """Its contents are not sent, nor downloaded for that, as another device may have new ones by then."""
+        self.have_placeholders("/p.txt")
+        for path, target, request in (
+            ("/f.txt", "/g.txt", "rename_items"), ("/proj/a.txt", "/a.txt", "move_nodes_to_node"),
+            ("/p.txt", "/dest/q.txt", "rename_items"),
+        ):
+            with self.subTest(target=target):
+                self.rename(path, target)
+                item = self.cloud.find(path)
+                send = getattr(self.cloud, request)
+
+                def change_after(*args):
+                    answer = send(*args)
+                    self.cloud.change(item, body=THEIRS)
+                    return answer
+
+                with patch.object(self.cloud, request, change_after), \
+                        patch.object(self.cloud, "get_file", side_effect=AssertionError):
+                    self.engine.sync_dirty_entries()
+                self.assertEqual(self.state.list_dirty_entries(), [])
+                self.assertEqual(self.cloud.tree()[target], THEIRS)
+        self.settle()
+        self.assertNotIn("update", [what for what, _path in self.cloud.log])
 
     def test_changed_on_icloud_just_before_it_is_renamed(self):
         """iCloud renames it all the same."""

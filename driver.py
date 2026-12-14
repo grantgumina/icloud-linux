@@ -4831,13 +4831,14 @@ class ICloudSyncEngine:
             if is_placeholder(entry) and not entry["remote_drivewsid"] and self._forget_placeholder(entry):
                 return
 
-            self.ensure_local_file(entry["path"])
-
             if entry["remote_drivewsid"]:
                 if not self._sync_move_or_rename(entry):
                     self._send_as_new(entry, sent)
                     return
+                if self._is_settled(entry):
+                    return
                 entry = self._read_again(entry)
+            self.ensure_local_file(entry["path"])
 
             place = self.state.remote_path(entry["path"])
             if not entry["remote_drivewsid"]:
@@ -4878,6 +4879,28 @@ class ICloudSyncEngine:
             self._log_sync("file-sync-complete", path=entry["path"], size=meta.get("size"))
         except Exception as exc:
             self._note_not_sent(entry, "Failed syncing file %s: %s", exc)
+
+    def _is_settled(self, entry):
+        """Record that *entry* has nothing more to send if it was only renamed, moved or touched; say whether that is so.
+
+        Sending contents that aren't new would take long, and could replace
+        those that another device has saved since.
+        """
+        with self.state.lock:
+            latest = self.state.get_entry(entry["path"])
+            if (
+                not latest
+                or latest["tombstone"]
+                or latest["remote_drivewsid"] != entry["remote_drivewsid"]
+                or not self._is_unchanged_here(latest)
+                or not latest["synced_path"]
+                or os.path.dirname(latest["synced_path"]) != os.path.dirname(self.state.remote_path(entry["path"]))
+            ):
+                return False
+            # If iCloud gave it another name, the next check does that here too.
+            self.state.mark_clean(entry["path"], synced_path=latest["synced_path"])
+        self._log_sync("file-sync-complete", path=entry["path"])
+        return True
 
     def _send_as_new(self, entry, sent):
         """Send a file that iCloud has deleted as a new one, since it was changed here."""

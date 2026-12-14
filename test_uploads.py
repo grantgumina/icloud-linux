@@ -250,6 +250,25 @@ class CheckedJustBeforeItIsReplacedTests(UploadTestCase):
                 self.settle()
                 self.assertEqual(self.cloud.tree()[path], b"mine")
 
+    def test_folder_deleted_just_before_the_new_contents_arrive_and_renamed_here(self):
+        """The folder itself has something to upload then, too."""
+        self.have("/D/", "/D/a")
+        self.write("/D/a", b"mine")
+
+        def delete_first(command):
+            self.delete_on_icloud("/D")
+            self.cloud.details = Mock(side_effect=ConnectionError("lost"))
+            return type(self.cloud).commit(self.cloud, command)
+
+        with patch.object(self.cloud, "commit", delete_first):
+            self.engine.sync_dirty_entries()
+        self.cloud.details.assert_called()
+        del self.cloud.details
+        self.rename("/D", "/E")
+        self.crawl()
+        self.settle()
+        self.assertEqual(self.cloud.tree(), {"/E": None, "/E/a": b"mine"})
+
 
 class NoDetailsTests(UploadTestCase):
     """iCloud may not give details of everything it lists: that doesn't mean it was deleted."""

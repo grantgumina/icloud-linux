@@ -3239,11 +3239,14 @@ class ICloudSyncEngine:
                     if is_placeholder(entry) and self._forget_placeholder(entry):
                         self._count_applied(applied, "removed", entry["path"])
                         continue
+                is_folder = self._is_directory_type(entry["type"])
+                has_unsent = is_folder and self._has_unsent(entry["path"], crawl_started_at)
+                if entry["dirty"]:
                     self.logger.warning("Remote deleted dirty path %s; keeping local copy for upload", entry["path"])
                     self.state.clear_remote_identity(entry["path"])
                     applied["detached"] += 1
                     continue
-                if self._is_directory_type(entry["type"]) and self._has_unsent(entry["path"], crawl_started_at):
+                if has_unsent:
                     # Removing the folder would delete those changes with it. Keep
                     # it without its remote identity, so the upload pass creates it
                     # again. This loop handles the entries inside it one by one.

@@ -2421,8 +2421,13 @@ class ICloudSyncEngine:
 
     def _note_listed(self, remote_drivewsid, listed_at):
         with self.retired_lock:
-            if listed_at > self.listed_at.get(remote_drivewsid, 0):
+            if not self._is_since(listed_at, self.listed_at.get(remote_drivewsid)):
                 self.listed_at[remote_drivewsid] = listed_at
+
+    @staticmethod
+    def _is_since(start, when, or_equal=True):
+        """Say whether *when* is *start* or later. A time in the future is from before the clock was corrected."""
+        return when is not None and (start < when or (or_equal and start == when)) and when <= time.time()
 
     def _forget_old_listings(self, crawl_started_at):
         """Drop what no listing still to be applied can be older than."""
@@ -2475,13 +2480,13 @@ class ICloudSyncEngine:
         with self.retired_lock:
             retired_at = self.retired_remote_ids.get(meta["remote_drivewsid"])
             newest = self.listed_at.get(meta["remote_drivewsid"])
-        if retired_at is not None and retired_at >= listed_at:
+        if self._is_since(listed_at, retired_at):
             return "replaced-or-deleted"
-        if newest is not None and newest > listed_at:
+        if self._is_since(listed_at, newest, or_equal=False):
             return "listed-later"
 
         def synced_since(entry):
-            return (entry.get("last_synced_at") or 0) >= crawl_started_at
+            return self._is_since(crawl_started_at, entry.get("last_synced_at"))
 
         if existing is None or (existing["path"] != meta["path"] and not existing["dirty"]):
             # It is about to be put at that path.
@@ -2493,7 +2498,7 @@ class ICloudSyncEngine:
                 return "parent-moved"
             occupant = self.state.get_entry(meta["path"])
             if occupant and occupant["remote_drivewsid"] and (
-                self.listed_at.get(occupant["remote_drivewsid"], 0) > listed_at
+                self._is_since(listed_at, self.listed_at.get(occupant["remote_drivewsid"]), or_equal=False)
                 or (not occupant["dirty"] and synced_since(occupant))
             ):
                 return "path-synced"
@@ -2800,17 +2805,13 @@ class ICloudSyncEngine:
                 if any(place.startswith(folder + "/") for folder in moved):
                     continue
                 synced_at = entry.get("last_synced_at")
-                if (
-                    crawl_started_at is not None
-                    and synced_at is not None
-                    and synced_at >= crawl_started_at
-                ):
+                if crawl_started_at is not None and self._is_since(crawl_started_at, synced_at):
                     self.logger.info(
                         "Keeping %s because it synced during the remote crawl",
                         entry["path"],
                     )
                     continue
-                if crawl_started_at is not None and self.listed_at.get(remote_id, 0) >= crawl_started_at:
+                if crawl_started_at is not None and self._is_since(crawl_started_at, self.listed_at.get(remote_id)):
                     # Added by a folder refresh after the crawl had listed that folder.
                     continue
                 if entry["dirty"]:
@@ -3579,7 +3580,7 @@ class ICloudSyncEngine:
             if (
                 self.state.has_unsynced_descendants(path)
                 or any(busy == path or busy.startswith(inside) for busy in self._paths_being_sent())
-                or (entry["last_synced_at"] or 0) >= int(listed_at)
+                or self._is_since(int(listed_at), entry["last_synced_at"])
             ):
                 # The next full crawl keeps such a folder and uploads it again.
                 return
@@ -3642,8 +3643,8 @@ class ICloudSyncEngine:
                 or entry["tombstone"]
                 or not entry["remote_drivewsid"]
                 or self._is_syncing(path)
-                or (entry["last_synced_at"] or 0) >= int(listed_at)
-                or self.listed_at.get(entry["remote_drivewsid"], 0) >= listed_at
+                or self._is_since(int(listed_at), entry["last_synced_at"])
+                or self._is_since(listed_at, self.listed_at.get(entry["remote_drivewsid"]))
             ):
                 return
             self.logger.info(

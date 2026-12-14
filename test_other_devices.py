@@ -1,7 +1,9 @@
 """Changes on other devices that meet changes here which have yet to be sent."""
 
 import os
+import time
 import unittest
+from unittest.mock import patch
 
 import test_concurrent_changes
 
@@ -101,6 +103,26 @@ class DeletedInConflictCopyTests(OtherDeviceTestCase):
         self.crawl()
         self.settle()
         self.assertFalse([path for path in self.local() if path.endswith(("/M", "/M/f"))])
+
+
+class WrongClockTests(OtherDeviceTestCase):
+    """The clock was hours ahead when iCloud was checked, and was corrected then."""
+
+    def test_changes_are_found(self):
+        self.have("/a", "/b", "/A/", "/A/x")
+        now = time.time()
+        with patch("driver.time.time", lambda: now + 7 * 3600):
+            self.write("/c", b"c")
+            self.engine.sync_dirty_entries()
+            self.engine._run_remote_refresh("test")
+        self.change_on_icloud("/a")
+        self.change_on_icloud("/c")
+        self.move_on_icloud("/b", "/A/b")
+        self.delete_on_icloud("/A/x")
+        self.engine._run_remote_refresh("test")
+        for path in self.state.list_unhydrated_paths():
+            self.engine.ensure_local_file(path)
+        self.assertEqual(self.local(), {"/A": None, "/A/b": b"/b", "/a": THEIRS, "/c": THEIRS})
 
 
 if __name__ == "__main__":

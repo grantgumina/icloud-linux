@@ -527,7 +527,8 @@ class SyncState:
                     last_synced_at INTEGER,
                     synced_path TEXT,
                     sent_sha256 TEXT,
-                    remote_stamp TEXT
+                    remote_stamp TEXT,
+                    remote_owner TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_entries_remote_drivewsid
                     ON entries(remote_drivewsid);
@@ -574,6 +575,8 @@ class SyncState:
                     "UPDATE entries SET remote_stamp = size || strftime(' %Y-%m-%dT%H:%M:%SZ', mtime, 'unixepoch')"
                     " WHERE type = 'file' AND dirty = 0 AND remote_etag IS NOT NULL"
                 )
+            if "remote_owner" not in columns:
+                self.conn.execute("ALTER TABLE entries ADD COLUMN remote_owner TEXT")
             if not self.count_entries():
                 self.set_current()
 
@@ -631,6 +634,7 @@ class SyncState:
             "synced_path": entry.get("synced_path", entry["path"]),
             "sent_sha256": entry.get("sent_sha256"),
             "remote_stamp": entry.get("remote_stamp"),
+            "remote_owner": entry.get("remote_owner"),
         }
         with self.transaction():
             self.conn.execute(
@@ -638,11 +642,11 @@ class SyncState:
                 INSERT INTO entries (
                     path, type, parent_path, remote_drivewsid, remote_docwsid, remote_etag,
                     remote_zone, remote_shareid, size, mtime, hydrated, dirty, tombstone, local_sha256,
-                    last_synced_at, synced_path, sent_sha256, remote_stamp
+                    last_synced_at, synced_path, sent_sha256, remote_stamp, remote_owner
                 ) VALUES (
                     :path, :type, :parent_path, :remote_drivewsid, :remote_docwsid, :remote_etag,
                     :remote_zone, :remote_shareid, :size, :mtime, :hydrated, :dirty, :tombstone, :local_sha256,
-                    :last_synced_at, :synced_path, :sent_sha256, :remote_stamp
+                    :last_synced_at, :synced_path, :sent_sha256, :remote_stamp, :remote_owner
                 )
                 ON CONFLICT(path) DO UPDATE SET
                     type = excluded.type,
@@ -661,7 +665,8 @@ class SyncState:
                     last_synced_at = excluded.last_synced_at,
                     synced_path = excluded.synced_path,
                     sent_sha256 = excluded.sent_sha256,
-                    remote_stamp = excluded.remote_stamp
+                    remote_stamp = excluded.remote_stamp,
+                    remote_owner = excluded.remote_owner
                 """,
                 payload,
             )
@@ -1124,6 +1129,7 @@ class SyncState:
                         remote_stamp = NULL,
                         remote_zone = NULL,
                         remote_shareid = NULL,
+                        remote_owner = NULL,
                         synced_path = NULL,
                         sent_sha256 = NULL,
                         dirty = 1,
@@ -1172,6 +1178,7 @@ class SyncState:
 
     REMOTE_IDENTITY = (
         "remote_drivewsid", "remote_docwsid", "remote_etag", "remote_stamp", "remote_zone", "remote_shareid",
+        "remote_owner",
     )
 
     def inherit_identity(self, entry):
@@ -1254,6 +1261,7 @@ class SyncState:
                     remote_stamp = NULL,
                     remote_zone = NULL,
                     remote_shareid = NULL,
+                    remote_owner = NULL,
                     synced_path = NULL,
                     dirty = 1,
                     tombstone = 0
@@ -4274,7 +4282,7 @@ class ICloudSyncEngine:
         answers = {item["drivewsid"]: {} for item in items}
         for item in response.json()["items"]:
             if item.get("drivewsid") in answers:
-                answers[item["drivewsid"]] = {"type": item["drivewsid"].split("::")[0], **item}
+                answers[item["drivewsid"]] = item  # It may have no "type".
         return answers
 
     def _ask_folders(self, nodes):
@@ -5282,6 +5290,7 @@ class ICloudSyncEngine:
             "etag": entry.get("remote_etag"),
             "zone": entry.get("remote_zone"),
             "shareID": entry.get("remote_shareid"),
+            "owner": {"ownerRecordName": entry.get("remote_owner")},
             "size": int(entry.get("size", 0) or 0),
             "type": entry.get("type", "file").upper(),
             "name": os.path.basename(entry["path"].rstrip("/")) or "root",
@@ -5305,6 +5314,8 @@ class ICloudSyncEngine:
             "remote_stamp": stamp,
             "remote_zone": data.get("zone"),
             "remote_shareid": data.get("shareID"),
+            # What somebody else shares can only be downloaded with that.
+            "remote_owner": (data.get("owner") or {}).get("ownerRecordName") if data.get("shareID") else None,
             "size": size,
             "mtime": parse_remote_time(modified_at),
         }

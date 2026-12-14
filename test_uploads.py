@@ -14,6 +14,7 @@ import driver
 import sync
 import test_concurrent_changes
 from driver import TRASH_PARENT_ID, SyncState
+from test_moves_and_deletes import ZONE, FakeICloud
 from pyicloud.exceptions import PyiCloudAPIResponseException
 
 THEIRS = b"theirs, and longer"
@@ -287,6 +288,43 @@ class NoDetailsTests(UploadTestCase):
         self.write("/E/newer", b"newer")
         self.delete_on_icloud("/E")
         self.assert_everywhere({**self.expected, "/E/new": b"three", "/E/newer": b"newer"})
+
+
+class SharedFolderTests(UploadTestCase):
+    """Ids of what somebody else shares look different, and downloading it takes the name of its owner."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/S/")
+        cloud = self.cloud
+        folder, self.file = ["%s_IN_SHARED_FOLDER::%s::shared" % (kind, ZONE) for kind in ("FOLDER", "FILE")]
+        cloud.items[folder] = cloud.items.pop(cloud.find("/S"))
+        item = cloud.items.pop(cloud.add("/S/a.txt", b"theirs"))
+        cloud.items[self.file] = item
+        data, get_file = cloud._data, cloud.get_file
+
+        def shared_data(remote_id):
+            shared = {"shareID": {"zone": "z"}, "owner": {"ownerRecordName": "_owner"}}
+            return {**data(remote_id), **(shared if remote_id in (folder, self.file) else {})}
+
+        def get_shared(document_id, owner_record_name=None, **kwargs):
+            if owner_record_name != "_owner":
+                raise PyiCloudAPIResponseException("Not Found", 404)
+            return get_file(document_id, **kwargs)
+
+        cloud._data, cloud.get_file = shared_data, get_shared
+        cloud.file_id = lambda document_id: self.file if document_id == "shared" else FakeICloud.file_id(document_id)
+        self.crawl()
+
+    def test_downloaded(self):
+        self.assertEqual(self.read("/S/a.txt"), b"theirs")
+
+    def test_changed_here_and_there(self):
+        self.write("/S/a.txt", b"mine")
+        self.cloud.change(self.file, body=THEIRS)
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.state.get_entry("/S/a.txt")["type"], "file")
+        self.assertEqual(self.read("/S/a.txt"), THEIRS)
 
 
 class RequestsTests(UploadTestCase):

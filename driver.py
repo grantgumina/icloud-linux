@@ -2873,6 +2873,8 @@ class ICloudSyncEngine:
         is_folder = self._is_directory_type(meta["type"])
         existing = self.state.get_entry_by_remote_id(meta["remote_drivewsid"])
         stale = self._stale_listing_reason(meta, existing, skipped_dirs, crawl_started_at)
+        if stale == "parent-moved" and is_folder and existing and self._undo_opposite_move(existing, meta):
+            stale = self._stale_listing_reason(meta, existing, skipped_dirs, crawl_started_at)
         if stale:
             # What is in a folder still at that path is judged by itself.
             if is_folder and (existing is None or existing["path"] != meta["path"]):
@@ -2952,6 +2954,33 @@ class ICloudSyncEngine:
             self._count_applied(applied, "added", meta["path"])
         elif self._refresh_clean_entry(existing, meta):
             self._count_applied(applied, "changed", meta["path"])
+
+    def _undo_opposite_move(self, folder, meta):
+        """Undo the move of another folder into *folder* if iCloud has *folder* in that one; say whether there was one.
+
+        Another device moved it there, so iCloud would refuse the move that was
+        made here for good. The caller holds state.lock.
+        """
+        above = os.path.dirname(meta["path"])
+        while above != "/":
+            moved = self.state.get_entry_by_synced_path(above)
+            parent = os.path.dirname(above)
+            if (
+                moved
+                and moved["dirty"]
+                and not moved["tombstone"]
+                and moved["path"].startswith(folder["path"] + "/")
+                and not self.state.get_entry(above)
+                and not self.mirror.exists(above)
+                and self.mirror.is_dir(parent)
+            ):
+                self.logger.warning(
+                    "Moving %s back to %s, as another device has moved %s into it", moved["path"], above, folder["path"]
+                )
+                self._rename_like_icloud(moved["path"], above)
+                return True
+            above = parent
+        return False
 
     @staticmethod
     def _is_unchanged_here(entry):

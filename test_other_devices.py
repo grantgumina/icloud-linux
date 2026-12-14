@@ -60,6 +60,28 @@ class RenamedFolderTests(OtherDeviceTestCase):
         self.assertTrue(self.mirror.exists("/C/B/new"))
 
 
+class OppositeMoveTests(OtherDeviceTestCase):
+    """A folder is moved into another one here, while another device moves that one into the first."""
+
+    def test_the_other_device_wins(self):
+        self.have("/A/", "/A/a", "/A/sub/", "/B/", "/B/b", "/B/sub/")
+        for place in ("/A/B", "/A/sub/B"):
+            for checks_first in (False, True):
+                with self.subTest(place=place, checks_first=checks_first):
+                    self.rename("/A", "/B/sub/mine")
+                    self.write("/B/sub/mine/new", b"new")
+                    self.move_on_icloud("/B", place)
+                    if checks_first:
+                        self.crawl()
+                    self.assert_everywhere({
+                        "/A": None, "/A/a": b"/A/a", "/A/new": b"new", "/A/sub": None,
+                        place: None, place + "/b": b"/B/b", place + "/sub": None,
+                    })
+                    self.rename(place, "/B")
+                    self.remove("/A/new")
+                    self.settle()
+
+
 class MovedIntoDeletedFolderTests(OtherDeviceTestCase):
     """Another device moves something into a folder that was deleted here, before that was sent."""
 

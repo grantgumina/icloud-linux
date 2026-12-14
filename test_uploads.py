@@ -677,6 +677,63 @@ class RetryTests(UploadTestCase):
         self.assertEqual(self.cloud.tree(), {"/other": b"/other", "/z": b"/z"})
 
 
+    def always_throttled(self, *paths):
+        """Have iCloud answer 503 to each upload, rename or delete of these."""
+        refuse = PyiCloudAPIResponseException("no", 503)
+        commit, change = self.cloud.commit, self.cloud._change
+
+        def refuse_upload(command):
+            if "/" + command["path"]["path"] in paths:
+                raise refuse
+            return commit(command)
+
+        def refuse_change(what, remote_id, *args, **kwargs):
+            if self.cloud.path(remote_id) in paths:
+                raise refuse
+            return change(what, remote_id, *args, **kwargs)
+
+        self.cloud.commit, self.cloud._change = refuse_upload, refuse_change
+
+    def assert_others_are_sent(self, sync):
+        self.have("/a-deleted", "/b-renamed", "/d-deleted", "/e-renamed")
+        self.always_throttled("/a-deleted", "/b-renamed", "/c-new")
+        self.write("/c-new", b"c")
+        self.write("/f-new", b"f")
+        for path in ("/a-deleted", "/d-deleted"):
+            self.remove(path)
+        self.rename("/b-renamed", "/b")
+        self.rename("/e-renamed", "/e")
+        sync()
+        self.assertEqual(
+            self.cloud.tree(),
+            {"/a-deleted": b"/a-deleted", "/b-renamed": b"/b-renamed", "/e": b"/e-renamed", "/f-new": b"f"},
+        )
+
+    def test_some_that_are_always_throttled(self):
+        self.assert_others_are_sent(lambda: self.passes(3600))
+
+    def test_sync_now_with_some_that_are_always_throttled(self):
+        self.assert_others_are_sent(lambda: [self.engine.run_manual_sync() for _ in range(4)])
+
+    def test_what_waited_is_sent_in_the_same_pass(self):
+        """Offline, the first change stops each pass. Others need it: what is in a new folder, or the delete of an old one."""
+        self.have("/Old/", "/Old/x")
+        self.assertEqual(self.fs.mkdir("/New", 0o755), 0)
+        self.assertEqual(self.fs.mkdir("/New/New", 0o755), 0)
+        self.write("/New/New/a", b"a")
+        self.rename("/Old/x", "/x")
+        self.remove("/Old")
+        with patch.object(self.cloud, "post", Mock(side_effect=ConnectionError("offline"))), \
+                patch.object(self.cloud, "_change", Mock(side_effect=ConnectionError("offline"))), \
+                patch.object(self.cloud, "create_folders", Mock(side_effect=ConnectionError("offline"))):
+            for _ in range(20):
+                self.now += 30
+                with contextlib.suppress(ConnectionError):
+                    self.engine.sync_dirty_entries()
+        self.assertEqual(self.engine.run_manual_sync()["uploads_remaining"], 0)
+        self.assertEqual(self.cloud.tree(), {"/New": None, "/New/New": None, "/New/New/a": b"a", "/x": b"/Old/x"})
+
+
 class ThrottledTests(UploadTestCase):
     """iCloud answers 429 (Too Many Requests) for a while, or refuses the session."""
 

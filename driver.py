@@ -1660,7 +1660,8 @@ class ICloudSyncEngine:
         self.folder_lookups = {}
         # Changes that could not be sent: {iCloud id or path: {"state": what was
         # to be sent, "failures": how often, "until": when to try again
-        # (monotonic), "not_in_pass": which pass is too early for that}}.
+        # (monotonic), "pass": in which pass, "put_off": whether it stopped that
+        # one, so that all others are to be sent first}}.
         self.failed_uploads = {}
         self.upload_pass = 0  # Counts them.
         self.upload_pass_stopped = False
@@ -3642,7 +3643,8 @@ class ICloudSyncEngine:
         overlapped. Returns the result for the sync_done marker.
         """
         self._log_sync("sync-start")
-        self.failed_uploads.clear()  # The user may have solved what kept them from being sent.
+        for failed in list(self.failed_uploads.values()):  # The user may have solved what kept them from being sent.
+            failed.update(failures=0, until=0)
         self.requests_pause.until = 0
         error = None
         was_expired = self.auth_expired_since is not None
@@ -4027,7 +4029,6 @@ class ICloudSyncEngine:
             entry for entry in self.state.list_dirty_entries()
             if self._entry_allowed_to_sync(entry)
         ]
-        dirty_entries = self._without_failed(dirty_entries)
         if not dirty_entries and self.unchecked_since is None:
             return
 
@@ -4035,13 +4036,36 @@ class ICloudSyncEngine:
             self._log_sync("dirty-scan-paused", level=logging.DEBUG, dirty_count=len(dirty_entries))
             return
 
-        self._log_sync("dirty-scan", dirty_count=len(dirty_entries))
+        self.upload_pass += 1
+        keys = {self._upload_key(entry) for entry in dirty_entries}
+        self.failed_uploads = {key: failed for key, failed in self.failed_uploads.items() if key in keys}
 
-        dirty_entries = self._without_deleted_folders(dirty_entries)
-        self.unchecked_since = int(time.time())
-        if self._send_entries(dirty_entries):
-            # One may have been deleted since, and then what was sent went to iCloud's trash too.
-            self._without_deleted_folders([])
+        while True:
+            ready = self._ready_to_send()
+            if ready:
+                self._log_sync("dirty-scan", dirty_count=len(ready))
+            ready = self._without_deleted_folders(ready)
+            if ready:
+                self.unchecked_since = int(time.time())
+            if not self._send_entries(ready):
+                return
+            # Only now those that stopped a pass before, with what had to wait for them.
+            put_off = [failed for failed in self.failed_uploads.values() if failed["put_off"]]
+            if not put_off:
+                break
+            for failed in put_off:
+                failed["put_off"] = False
+        # One may have been deleted since, and then what was sent went to iCloud's trash too.
+        self._without_deleted_folders([])
+
+    def _ready_to_send(self):
+        """Return the changes that are to be sent now."""
+        return [
+            entry for entry in self.state.list_dirty_entries()
+            if self._entry_allowed_to_sync(entry, warn=False)
+            and not self._is_waiting(entry)
+            and (entry["tombstone"] or not self._is_unfinished(entry["path"]))
+        ]
 
     def _has_unsent(self, folder, since):
         """Say whether *folder*, which was deleted on iCloud, has something in it that only this computer has.
@@ -4197,7 +4221,7 @@ class ICloudSyncEngine:
             path = entry["synced_path"] or path
         category = self._note_api_error(exc, op, path)
         self.logger.error(message, path, exc)
-        if category in ("auth", "terms", "throttled"):
+        if category in ("auth", "terms"):
             return  # That stops the pass.
         current = self.state.get_entry(entry["path"])
         if entry["remote_drivewsid"]:
@@ -4206,19 +4230,19 @@ class ICloudSyncEngine:
             return
         key, state = self._upload_key(current), self._upload_state(current)
         known = self.failed_uploads.get(key)
-        failures = known["failures"] if known and known["state"] == state else 0
-        wait, not_in_pass = 0, self.upload_pass
-        if category == "network":
-            # Not its fault, unless it is so big that it always takes too long,
-            # so let others go first in the next pass.
+        failures, wait = known["failures"] if known and known["state"] == state else 0, 0
+        # Most likely not its fault, but it may be so big that it always takes
+        # too long, for example. So the others go first in the next pass.
+        put_off = category in ("network", "throttled")
+        if put_off:
             self.upload_pass_stopped = True
-            not_in_pass += 1
         else:
             failures += 1
             if failures > 1:
                 wait = min(self.UPLOAD_RETRY_SECONDS * 2 ** (failures - 2), self.UPLOAD_RETRY_LIMIT_SECONDS)
         self.failed_uploads[key] = {
-            "state": state, "failures": failures, "until": time.monotonic() + wait, "not_in_pass": not_in_pass,
+            "state": state, "failures": failures, "until": time.monotonic() + wait,
+            "pass": self.upload_pass, "put_off": put_off,
         }
 
     def _is_waiting(self, entry):
@@ -4227,21 +4251,8 @@ class ICloudSyncEngine:
         return (
             failed is not None
             and failed["state"] == self._upload_state(entry)
-            and (time.monotonic() < failed["until"] or self.upload_pass <= failed["not_in_pass"])
+            and (failed["put_off"] or failed["pass"] == self.upload_pass or time.monotonic() < failed["until"])
         )
-
-    def _without_failed(self, entries):
-        """Begin an upload pass; return those of *entries* that are to be sent in it."""
-        self.upload_pass += 1
-        keys = {self._upload_key(entry) for entry in entries}
-        self.failed_uploads = {key: failed for key, failed in self.failed_uploads.items() if key in keys}
-        entries = [entry for entry in entries if entry["tombstone"] or not self._is_unfinished(entry["path"])]
-        ready = [entry for entry in entries if not self._is_waiting(entry)]
-        if not ready:  # There are no others to go first.
-            for failed in self.failed_uploads.values():
-                failed["not_in_pass"] = 0
-            ready = [entry for entry in entries if not self._is_waiting(entry)]
-        return ready
 
     def _moves_first(self, entries):
         """Put what was moved before others, each after the one that has its new name on iCloud.

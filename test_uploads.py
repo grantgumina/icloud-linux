@@ -423,6 +423,24 @@ class RequestsTests(UploadTestCase):
         write.assert_not_called()
         self.assertEqual(self.state.list_entries(), entries)
 
+    def test_renamed_elsewhere_after_it_was_saved_here(self):
+        """However iCloud writes the time of it, that is not a new version of its contents."""
+        data = self.cloud._data
+        for written in ("%sZ", "%s.000Z", "%s+00:00"):
+            with self.subTest(written=written):
+                self.cloud._data = lambda remote_id: {
+                    key: written % value.rstrip("Z") if key == "dateModified" else value
+                    for key, value in data(remote_id).items()
+                }
+                self.write("/a", b"new")
+                self.engine.sync_dirty_entries()
+                self.cloud.change("/a", name="b")
+                with patch.object(self.cloud, "get_file", side_effect=AssertionError("downloaded")):
+                    self.crawl()
+                    self.assertEqual(self.local(), {"/b": b"new"})
+                self.remove("/b")
+                self.settle()
+
     def test_listing_from_before_the_answer(self):
         """A folder listed while a file in it is being saved can still have the old version."""
         self.have("/a")

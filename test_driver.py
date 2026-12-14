@@ -821,7 +821,7 @@ class RevalidateOnOpenTests(unittest.TestCase):
                 "remote_drivewsid": "file-1",
                 "remote_docwsid": "doc-1",
                 "remote_etag": "etag-1",
-                "remote_stamp": "3 1970-01-01T00:01:40Z",
+                "remote_stamp": "3 100",
                 "size": 3,
                 "mtime": 100,
                 "hydrated": True,

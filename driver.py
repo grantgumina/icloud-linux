@@ -358,17 +358,12 @@ NO_SIZE = "?"
 
 
 def parse_remote_time(value):
-    if not value:
-        return int(time.time())
+    """Return a time that iCloud gives, such as 2026-01-31T12:00:00Z, in seconds, or None."""
     try:
-        parsed = datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        parsed = datetime.datetime.fromisoformat((value or "").replace("Z", "+00:00"))
     except ValueError:
-        return int(time.time())
-    return int(calendar_timegm(parsed.timetuple()))
-
-
-def calendar_timegm(timetuple):
-    return int(datetime.datetime(*timetuple[:6], tzinfo=datetime.timezone.utc).timestamp())
+        return None
+    return int((parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.timezone.utc)).timestamp())
 
 
 def sha256_chunks(chunks):
@@ -589,7 +584,7 @@ class SyncState:
                 self.conn.execute("ALTER TABLE entries ADD COLUMN remote_stamp TEXT")
                 # A guess for files that were uploaded: the first check corrects those.
                 self.conn.execute(
-                    "UPDATE entries SET remote_stamp = size || strftime(' %Y-%m-%dT%H:%M:%SZ', mtime, 'unixepoch')"
+                    "UPDATE entries SET remote_stamp = size || ' ' || mtime"
                     " WHERE type = 'file' AND dirty = 0 AND remote_etag IS NOT NULL"
                 )
             if "remote_owner" not in columns:
@@ -5412,11 +5407,12 @@ class ICloudSyncEngine:
     def _node_to_meta(self, node, path):
         data = node.data
         node_type = data.get("type", "FILE").lower()
-        size, stamp, modified_at = 0, None, data.get("dateModified")
+        size, stamp, modified_at = 0, None, parse_remote_time(data.get("dateModified"))
         if not self._is_directory_type(node_type):
             size = int(data.get("size") or 0)
             known_size = NO_SIZE if data.get("size") is None else size
-            stamp = f"{known_size} {modified_at}" if modified_at or data.get("size") is None else None
+            if modified_at is not None or known_size == NO_SIZE:
+                stamp = f"{known_size} {modified_at}"
         return {
             "path": path,
             "type": node_type,
@@ -5430,7 +5426,7 @@ class ICloudSyncEngine:
             # What somebody else shares can only be downloaded with that.
             "remote_owner": (data.get("owner") or {}).get("ownerRecordName") if data.get("shareID") else None,
             "size": size,
-            "mtime": parse_remote_time(modified_at),
+            "mtime": int(time.time()) if modified_at is None else modified_at,
         }
 
     def _was_moved_there(self, entry, meta):

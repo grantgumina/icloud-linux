@@ -1393,6 +1393,7 @@ class ICloudSyncEngine:
     FOLDERS_PER_REQUEST = 25
     # How long to use pyicloud's drive object before asking for it again (see drive).
     DRIVE_RENEW_SECONDS = 600
+    DRIVE_RETRY_SECONDS = 60  # The same after that failed.
     # Wait this long before repeating a request that iCloud throttled.
     THROTTLED_RETRY_SECONDS = 3
     # If that doesn't help, a crawl pauses this long once and then gives up.
@@ -1532,6 +1533,9 @@ class ICloudSyncEngine:
         self.active_folders = {}
         self.folder_listed_at = {}
         self.opened_folders = {}
+        # Held while asking for the drive object, so only waited for if there is
+        # none yet. May be taken while holding any lock that may be held during
+        # a request; nothing else is taken while holding it.
         self.drive_lock = threading.Lock()
         self.known_drive = None
         self.drive_renew_at = 0
@@ -1556,11 +1560,29 @@ class ICloudSyncEngine:
         to iCloud, to check that the session may still use iCloud Drive. Here
         that happens now and then, and after the session was refused.
         """
-        with self.drive_lock:
+        drive = self.known_drive
+        if drive is not None and time.monotonic() < self.drive_renew_at:
+            return drive
+        # One thread asks, which can take minutes; the others go on with the known one.
+        if not self.drive_lock.acquire(blocking=drive is None):
+            return drive
+        try:
             if self.known_drive is None or time.monotonic() >= self.drive_renew_at:
-                self.known_drive = self.api.drive
-                self.drive_renew_at = time.monotonic() + self.DRIVE_RENEW_SECONDS
+                self._renew_drive()
             return self.known_drive
+        finally:
+            self.drive_lock.release()
+
+    def _renew_drive(self):
+        """Ask pyicloud for its drive object; raise if there is none or iCloud refuses the session."""
+        try:
+            self.known_drive = self.api.drive
+            self.drive_renew_at = time.monotonic() + self.DRIVE_RENEW_SECONDS
+        except Exception as exc:
+            self.drive_renew_at = time.monotonic() + self.DRIVE_RETRY_SECONDS
+            if self.known_drive is None or classify_icloud_error(exc) in ("auth", "terms"):
+                raise
+            self.logger.warning("Could not check the iCloud session, going on with it: %s", _error_summary(exc))
 
     def _log_sync(self, event, level=logging.INFO, **fields):
         details = " ".join(f"{key}={value!r}" for key, value in fields.items() if value is not None)

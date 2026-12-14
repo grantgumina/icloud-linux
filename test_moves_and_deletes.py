@@ -201,8 +201,9 @@ class FakeICloud:
         item = self.items[remote_id]
         return {"results": [{"status": {"status_code": 0, "error_message": "OK"}, "document": {
             "document_id": remote_id.split("::")[-1], "item_id": "i", "etag": self.etag(remote_id), "name": item["name"],
-            "size": len(body), "parent_id": item["parent"].split("::")[-1], "mtime": command["mtime"], "zone": ZONE,
-            "deleted": False, "type": "FILE",
+            "size": len(body), "mtime": command["mtime"], "zone": ZONE, "type": "FILE",
+            # It isn't known what it says about a file in the trash.
+            **({"parent_id": item["parent"].split("::")[-1], "deleted": False} if item["parent"] != TRASH_PARENT_ID else {}),
         }}]}
 
     @staticmethod

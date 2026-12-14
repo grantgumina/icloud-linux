@@ -326,5 +326,48 @@ class DeletedFileTests(OtherDeviceTestCase):
         raise ConnectionError("timed out")
 
 
+class MovedFileTests(OtherDeviceTestCase):
+    """A file was saved here, and moved to another folder on another device, when the upload is sent."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/A/", "/A/x", "/B/", "/B/C/", "/a", "/b")
+
+    def test_moved(self):
+        for old, new in ("/A/x", "/x"), ("/a", "/B/C/y"), ("/b", "/B/b"):
+            self.write(old, b"mine, " + old.encode())
+            self.move_on_icloud(old, new)
+        self.cloud.add("/b", THEIRS)
+        self.cloud.log.clear()
+        self.engine.sync_dirty_entries()
+        self.assertEqual(sorted(self.cloud.log), [("update", "/B/C/y"), ("update", "/B/b"), ("update", "/x")])
+        self.assertEqual(self.state.list_dirty_entries(), [])
+        self.settle()
+        self.assertEqual(self.cloud.tree(), {
+            "/A": None, "/B": None, "/B/C": None, "/B/C/y": b"mine, /a", "/B/b": b"mine, /b",
+            "/b": THEIRS, "/x": b"mine, /A/x",
+        })
+
+    def test_changed_too(self):
+        self.write("/a", b"mine")
+        self.move_on_icloud("/a", "/B/a")
+        self.change_on_icloud("/B/a")
+        self.assert_contents(b"/A/x", b"/b", b"mine", THEIRS)
+
+    def test_moved_after_an_upload_whose_answer_got_lost(self):
+        self.write("/a", b"mine")
+        with patch.object(self.cloud, "commit", lambda command: (type(self.cloud).commit(self.cloud, command), 1 / 0)):
+            self.engine.sync_dirty_entries()
+        self.move_on_icloud("/a", "/B/a")
+        self.write("/a", b"mine again")
+        self.assert_contents(b"/A/x", b"/b", b"mine again")
+
+    def test_moved_to_a_folder_that_was_deleted(self):
+        self.write("/a", b"mine")
+        self.move_on_icloud("/a", "/B/C/a")
+        self.delete_on_icloud("/B")
+        self.assert_contents(b"/A/x", b"/b", b"mine")
+
+
 if __name__ == "__main__":
     unittest.main()

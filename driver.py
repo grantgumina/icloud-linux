@@ -3840,8 +3840,16 @@ class ICloudSyncEngine:
                     if folder and folder["remote_drivewsid"]:
                         folders[folder["remote_drivewsid"]] = folder
             places = {os.path.dirname(place) for place in places}
-        # iCloud may have a folder in another one by now, so follow its answers.
-        answers, wanted = {}, [self._node_from_entry(folder) for folder in folders.values()]
+        _answers, in_trash = self._look_up([self._node_from_entry(folder) for folder in folders.values()])
+        return [folder for remote_id, folder in folders.items() if remote_id in in_trash]
+
+    def _look_up(self, nodes):
+        """Ask iCloud about *nodes* and all the folders above them, wherever they are by now.
+
+        Returns {drivewsid: its answer} and the ids of those in iCloud's trash:
+        only what was deleted itself says so, not what is in a deleted folder.
+        """
+        answers, wanted = {}, nodes
         while wanted:
             for start in range(0, len(wanted), self.FOLDERS_PER_REQUEST):
                 some = wanted[start:start + self.FOLDERS_PER_REQUEST]
@@ -3857,7 +3865,7 @@ class ICloudSyncEngine:
                 remote_id = answers[remote_id].get("parentId")
             return remote_id == TRASH_PARENT_ID
 
-        return [folder for remote_id, folder in folders.items() if is_deleted(remote_id)]
+        return answers, {remote_id for remote_id in answers if is_deleted(remote_id)}
 
     def _send_entries(self, dirty_entries):
         # What is in a folder is deleted before the folder.
@@ -4165,7 +4173,13 @@ class ICloudSyncEngine:
             parent_path, name = os.path.split(entry["path"])
             children = parent_node.get_children(force=True)
             self._check_not_deleted(parent_node)
-            current = self._current_version(children, entry)
+            moved_to = None
+            current = next((child for child in children if child.data["drivewsid"] == entry["remote_drivewsid"]), None)
+            if current is None and entry["remote_drivewsid"]:
+                entry = self._settle_upload(entry)
+                current, moved_to = self._moved_elsewhere(entry)
+            if current is None:
+                current = self._namesake(children, entry)
             if current is not None and self._changed_elsewhere(entry, current, place):
                 return
 
@@ -4186,7 +4200,7 @@ class ICloudSyncEngine:
                 if current is None:
                     parent_node.upload(stream)
                 else:
-                    self._upload_new_version(parent_node, current, stream)
+                    self._upload_new_version(moved_to or parent_node, current, stream)
             self._note_api_ok(upload_started)
             if current is None and entry["remote_drivewsid"]:
                 self._retire_remote_id(entry["remote_drivewsid"])
@@ -4198,7 +4212,12 @@ class ICloudSyncEngine:
                 return next((child for child in listed if child.data["drivewsid"] == current.data["drivewsid"]), None)
 
             requested_at = time.time()
-            meta = self._refresh_child_meta(parent_path, name, parent_node, find_uploaded)
+            if moved_to is None:
+                meta = self._refresh_child_meta(parent_path, name, parent_node, find_uploaded)
+            else:
+                # For the state, it is still here: the next check moves it there.
+                node = self._refresh_node_by_id(entry["remote_drivewsid"], entry.get("remote_shareid"))
+                meta = self._node_to_meta(node, entry["path"])
             self._record_sent(entry, sent, place, meta, requested_at, checksum=checksum, version=version)
             self._log_sync("file-sync-complete", path=entry["path"], size=meta.get("size"))
         except Exception as exc:
@@ -4288,18 +4307,24 @@ class ICloudSyncEngine:
     def _file_version(self, path):
         return self._version_of(self.mirror.stat_local(path))
 
-    def _current_version(self, children, entry):
-        """Return the one of iCloud's *children* of a folder that *entry* is to update or collides with, or None."""
+    def _moved_elsewhere(self, entry):
+        """Return the iCloud item of *entry*, which isn't in its folder any more, and the folder it is in: None if deleted."""
+        answers, in_trash = self._look_up([self._node_from_entry(entry)])
+        latest = answers[entry["remote_drivewsid"]]
+        folder = latest.get("parentId")
+        if not latest.get("etag") or entry["remote_drivewsid"] in in_trash or folder not in (ROOT_DRIVEWSID, *answers):
+            return None, None
+        if not self._same_contents(entry, latest):
+            raise RuntimeError("it was moved and changed on iCloud")  # The next check keeps both versions.
+        folder = self.drive.root if folder == ROOT_DRIVEWSID else DriveNode(self.drive, answers[folder])
+        return DriveNode(self.drive, latest), folder
+
+    def _namesake(self, children, entry):
+        """Return the one of iCloud's *children* of a folder that has the name of *entry*, or None."""
         name = os.path.basename(entry["path"])
-        namesake = None
-        for child in children:
-            if entry["remote_drivewsid"] and child.data["drivewsid"] == entry["remote_drivewsid"]:
-                return child
-            if child.name == name:
-                namesake = child
-        if namesake is not None:
-            if self._is_anothers(namesake.data["drivewsid"], entry):
-                raise RuntimeError("its name is still taken on iCloud, by something that was moved or deleted here")
+        namesake = next((child for child in children if child.name == name), None)
+        if namesake is not None and self._is_anothers(namesake.data["drivewsid"], entry):
+            raise RuntimeError("its name is still taken on iCloud, by something that was moved or deleted here")
         return namesake
 
     def _check_not_deleted(self, folder_node):

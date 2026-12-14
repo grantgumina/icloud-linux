@@ -304,9 +304,14 @@ class DeletedFileTests(OtherDeviceTestCase):
         self.assert_contents(THEIRS)
 
     def test_renamed_on_another_device(self):
-        self.move_on_icloud("/a", "/b")
-        self.remove("/a")
-        self.assert_contents()
+        for check_first in (False, True):
+            with self.subTest(check_first=check_first):
+                self.move_on_icloud("/a", "/b")
+                self.remove("/a")
+                if check_first:
+                    self.crawl()
+                self.assert_contents()
+                self.have("/a")
 
     def test_changed_and_renamed_to_the_name_of_a_new_file_of_the_same_size(self):
         mine = b"m" * len(THEIRS)

@@ -440,6 +440,7 @@ class SyncState:
     # mirror, so that the start can tell if it was changed without reading it.
     # iCloud's can differ: its time is that of the upload, and the size of a
     # package isn't that of its download. Of other files, they are iCloud's.
+    # remote_stamp has the size and time that iCloud has of any file.
     #
     # The local_sha256 of a file that iCloud has is that of the contents it has
     # there, in the version that remote_etag stands for. It is unset as soon as
@@ -500,7 +501,8 @@ class SyncState:
                     local_sha256 TEXT,
                     last_synced_at INTEGER,
                     synced_path TEXT,
-                    sent_sha256 TEXT
+                    sent_sha256 TEXT,
+                    remote_stamp TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_entries_remote_drivewsid
                     ON entries(remote_drivewsid);
@@ -540,6 +542,13 @@ class SyncState:
                 self.conn.execute("ALTER TABLE entries ADD COLUMN sent_sha256 TEXT")
                 # Older versions also kept the checksum of contents that were changed here.
                 self.conn.execute("UPDATE entries SET local_sha256 = NULL WHERE dirty = 1")
+            if "remote_stamp" not in columns:
+                self.conn.execute("ALTER TABLE entries ADD COLUMN remote_stamp TEXT")
+                # A guess for files that were uploaded: the first check corrects those.
+                self.conn.execute(
+                    "UPDATE entries SET remote_stamp = size || strftime(' %Y-%m-%dT%H:%M:%SZ', mtime, 'unixepoch')"
+                    " WHERE type = 'file' AND dirty = 0 AND remote_etag IS NOT NULL"
+                )
             if not self.count_entries():
                 self.set_current()
 
@@ -596,6 +605,7 @@ class SyncState:
             "last_synced_at": entry.get("last_synced_at"),
             "synced_path": entry.get("synced_path", entry["path"]),
             "sent_sha256": entry.get("sent_sha256"),
+            "remote_stamp": entry.get("remote_stamp"),
         }
         with self.transaction():
             self.conn.execute(
@@ -603,11 +613,11 @@ class SyncState:
                 INSERT INTO entries (
                     path, type, parent_path, remote_drivewsid, remote_docwsid, remote_etag,
                     remote_zone, remote_shareid, size, mtime, hydrated, dirty, tombstone, local_sha256,
-                    last_synced_at, synced_path, sent_sha256
+                    last_synced_at, synced_path, sent_sha256, remote_stamp
                 ) VALUES (
                     :path, :type, :parent_path, :remote_drivewsid, :remote_docwsid, :remote_etag,
                     :remote_zone, :remote_shareid, :size, :mtime, :hydrated, :dirty, :tombstone, :local_sha256,
-                    :last_synced_at, :synced_path, :sent_sha256
+                    :last_synced_at, :synced_path, :sent_sha256, :remote_stamp
                 )
                 ON CONFLICT(path) DO UPDATE SET
                     type = excluded.type,
@@ -625,7 +635,8 @@ class SyncState:
                     local_sha256 = excluded.local_sha256,
                     last_synced_at = excluded.last_synced_at,
                     synced_path = excluded.synced_path,
-                    sent_sha256 = excluded.sent_sha256
+                    sent_sha256 = excluded.sent_sha256,
+                    remote_stamp = excluded.remote_stamp
                 """,
                 payload,
             )
@@ -809,6 +820,7 @@ class SyncState:
                     remote_drivewsid = COALESCE(?, remote_drivewsid),
                     remote_docwsid = COALESCE(?, remote_docwsid),
                     remote_etag = COALESCE(?, remote_etag),
+                    remote_stamp = COALESCE(?, remote_stamp),
                     remote_zone = COALESCE(?, remote_zone),
                     local_sha256 = COALESCE(?, local_sha256),
                     last_synced_at = ?,
@@ -820,6 +832,7 @@ class SyncState:
                     remote_meta.get("remote_drivewsid"),
                     remote_meta.get("remote_docwsid"),
                     remote_meta.get("remote_etag"),
+                    remote_meta.get("remote_stamp"),
                     remote_meta.get("remote_zone"),
                     local_sha256,
                     int(time.time()),
@@ -1083,6 +1096,7 @@ class SyncState:
                         remote_drivewsid = NULL,
                         remote_docwsid = NULL,
                         remote_etag = NULL,
+                        remote_stamp = NULL,
                         remote_zone = NULL,
                         remote_shareid = NULL,
                         synced_path = NULL,
@@ -1131,7 +1145,9 @@ class SyncState:
         folder = self.get_entry(parent)
         return bool(folder and folder["remote_drivewsid"] and synced_path == "%s/%s" % (folder["synced_path"], name))
 
-    REMOTE_IDENTITY = ("remote_drivewsid", "remote_docwsid", "remote_etag", "remote_zone", "remote_shareid")
+    REMOTE_IDENTITY = (
+        "remote_drivewsid", "remote_docwsid", "remote_etag", "remote_stamp", "remote_zone", "remote_shareid",
+    )
 
     def inherit_identity(self, entry):
         """Let a new file take over the iCloud item of *entry*, which was saved over and is going away.
@@ -1191,15 +1207,16 @@ class SyncState:
 
     def set_remote_version(self, meta):
         """Record the version that iCloud has of an item, wherever that is here."""
-        remote_drivewsid, etag = meta["remote_drivewsid"], meta["remote_etag"]
+        version = {key: meta[key] for key in ("remote_etag", "remote_stamp")}
         with self.transaction():
             self.conn.execute(
-                "UPDATE entries SET remote_etag = ? WHERE remote_drivewsid = ?", (etag, remote_drivewsid)
+                "UPDATE entries SET remote_etag = ?, remote_stamp = ? WHERE remote_drivewsid = ?",
+                (*version.values(), meta["remote_drivewsid"]),
             )
             for trashed in self.trashed_entries.values():
                 for entry in trashed:
-                    if entry["remote_drivewsid"] == remote_drivewsid:
-                        entry["remote_etag"] = etag
+                    if entry["remote_drivewsid"] == meta["remote_drivewsid"]:
+                        entry.update(version)
 
     def clear_remote_identity(self, path):
         with self.transaction():
@@ -1209,6 +1226,7 @@ class SyncState:
                 SET remote_drivewsid = NULL,
                     remote_docwsid = NULL,
                     remote_etag = NULL,
+                    remote_stamp = NULL,
                     remote_zone = NULL,
                     remote_shareid = NULL,
                     synced_path = NULL,
@@ -2001,6 +2019,7 @@ class ICloudSyncEngine:
             self.state.upsert_entry({
                 **entry, **found,
                 "remote_etag": (entry["remote_etag"] or "").split("::")[0] + "::unknown",
+                "remote_stamp": None,
                 "local_sha256": None,
                 "sent_sha256": self.mirror.file_sha256(path),
             })
@@ -2183,9 +2202,7 @@ class ICloudSyncEngine:
                 if not current or current["remote_drivewsid"] != entry["remote_drivewsid"]:
                     # It, or a folder it is in, may have been renamed.
                     current = self.state.get_entry_by_remote_id(entry["remote_drivewsid"])
-                if not self._needs_download(current) or (
-                    contents_version(current["remote_etag"]) != contents_version(entry["remote_etag"])
-                ):
+                if not self._needs_download(current) or not self._same_contents(entry, current):
                     self._log_sync("hydrate-outdated", level=logging.INFO, path=path)
                     return
                 path = current["path"]
@@ -3208,7 +3225,7 @@ class ICloudSyncEngine:
 
     def _remote_file_changed(self, entry, meta):
         """Return True if *meta* describes another version of a file than *entry*."""
-        if contents_version(entry["remote_etag"]) != contents_version(meta["remote_etag"]):
+        if not self._same_contents(entry, meta):
             return True
         if entry["size"] or not meta["size"]:
             return False
@@ -3238,6 +3255,7 @@ class ICloudSyncEngine:
         oldpath = entry["path"]
         newpath = meta["path"]
         renamed = oldpath != newpath
+        should_replace = not self._is_directory_type(meta["type"]) and self._remote_file_changed(entry, meta)
         if renamed:
             self._log_sync("remote-rename", path=oldpath, target_path=newpath, entry_type=meta["type"])
             self._rename_like_icloud(oldpath, newpath)
@@ -3260,7 +3278,6 @@ class ICloudSyncEngine:
             )
             return renamed
 
-        should_replace = entry is None or self._remote_file_changed(entry, meta)
         hydrated = bool(entry and entry["hydrated"] and not should_replace)
         if should_replace:
             self._log_sync(
@@ -4529,6 +4546,7 @@ class ICloudSyncEngine:
         by now: that is for the next check to see. A rename isn't refused for
         that, so whoever sends one has to look at what the answer says.
         """
+        needed = ("etag", "parentId", "name") + (() if self._is_directory_type(entry["type"]) else ("dateModified",))
         for _attempt in range(3):
             started = time.monotonic()
             answer = send()
@@ -4540,7 +4558,7 @@ class ICloudSyncEngine:
             node.data.update(item)
             if status == "OK":
                 self._note_api_ok(started)
-                if what != "delete" and not all(map(item.get, ("etag", "parentId", "name"))):
+                if what != "delete" and not all(map(item.get, needed)):
                     node.data.update(self._ask([node])[entry["remote_drivewsid"]])
                 return
             is_gone = item.get("parentId") == TRASH_PARENT_ID or not item.get("etag")
@@ -4561,8 +4579,15 @@ class ICloudSyncEngine:
 
     @staticmethod
     def _same_contents(entry, meta):
-        """Say whether a file still has the contents it had as *entry* in *meta*, a later version of it on iCloud."""
-        return contents_version(entry["remote_etag"]) == contents_version(meta["remote_etag"])
+        """Say whether a file still has the contents it had as *entry* in *meta*, a later version of it on iCloud.
+
+        To iCloud, a file that was only renamed is a new version too. But it
+        keeps its size and the time it was saved at.
+        """
+        if contents_version(entry["remote_etag"]) == contents_version(meta["remote_etag"]):
+            return True
+        old_name, name = (os.path.basename(item.get("synced_path") or item["path"]) for item in (entry, meta))
+        return old_name != name and bool(entry["remote_stamp"]) and entry["remote_stamp"] == meta["remote_stamp"]
 
     def _note_version(self, entry, node):
         """Record the version of *entry* that iCloud has by now, *node*; return the entry.
@@ -4575,7 +4600,7 @@ class ICloudSyncEngine:
         is_known = self._is_directory_type(entry["type"]) or self._same_contents(entry, meta)
         if is_known or (sent and self._remote_checksum(node) == sent):
             self.state.set_remote_version(meta)
-            entry = {**entry, "remote_etag": meta["remote_etag"]}
+            entry = {**entry, "remote_etag": meta["remote_etag"], "remote_stamp": meta["remote_stamp"]}
         if sent:
             with self.state.lock:
                 current = self.state.get_entry_by_remote_id(entry["remote_drivewsid"])
@@ -4945,7 +4970,7 @@ class ICloudSyncEngine:
         }
         if sent.get("receipt"):  # absent for empty files
             data["receipt"] = sent["receipt"]
-        now = int(time.time() * 1000)
+        now = int(time.time())
         response = drive.session.post(
             drive._document_root + f"/ws/{zone}/update/documents",
             params={**drive.params, **drive._get_token_from_cookie()},
@@ -4958,8 +4983,8 @@ class ICloudSyncEngine:
                 "allow_conflict": True,
                 "create_short_guid": True,
                 "file_flags": {"is_writable": True, "is_executable": False, "is_hidden": False},
-                "mtime": now,
-                "btime": now,
+                "mtime": now * 1000,
+                "btime": now * 1000,
             },
         )
         drive._raise_if_error(response)
@@ -4977,7 +5002,8 @@ class ICloudSyncEngine:
         # In shared folders, ids are different.
         is_known = remote_id or folder.data["drivewsid"].startswith("FOLDER::")
         if is_known and document and document.get("etag") and document.get("name"):
-            node.data.update(etag=document["etag"], name=document["name"], size=sent["size"])
+            modified = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            node.data.update(etag=document["etag"], name=document["name"], size=sent["size"], dateModified=modified)
         else:
             children = folder.get_children(force=True)
             node = next((child for child in children if child.data.get("docwsid") == document_id), None)
@@ -5161,10 +5187,10 @@ class ICloudSyncEngine:
     def _node_to_meta(self, node, path):
         data = node.data
         node_type = data.get("type", "FILE").lower()
-        if self._is_directory_type(node_type):
-            size = 0
-        else:
+        size, stamp, modified_at = 0, None, data.get("dateModified")
+        if not self._is_directory_type(node_type):
             size = int(data.get("size", 0) or 0)
+            stamp = f"{size} {modified_at}" if modified_at else None
         return {
             "path": path,
             "type": node_type,
@@ -5172,10 +5198,11 @@ class ICloudSyncEngine:
             "remote_drivewsid": data.get("drivewsid"),
             "remote_docwsid": data.get("docwsid"),
             "remote_etag": data.get("etag"),
+            "remote_stamp": stamp,
             "remote_zone": data.get("zone"),
             "remote_shareid": data.get("shareID"),
             "size": size,
-            "mtime": parse_remote_time(data.get("dateModified")),
+            "mtime": parse_remote_time(modified_at),
         }
 
     def _was_moved_there(self, entry, meta):
@@ -5491,6 +5518,7 @@ class ICloudFS(Fuse):
                         **known,
                         "synced_path": deleted["synced_path"],
                         "remote_etag": deleted["remote_etag"],
+                        "remote_stamp": deleted["remote_stamp"],
                         "local_sha256": deleted["local_sha256"],
                     }
             if unsent:

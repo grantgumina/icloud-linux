@@ -81,6 +81,21 @@ class UnchangedOnICloudTests(StartupTestCase):
         self.assertFalse(self.is_downloaded("/a"))
         self.assert_everywhere({"/a": b"/b"})
 
+    def test_renamed_after_an_update_of_this_program(self):
+        """The first versions didn't record the size and time that iCloud has."""
+        self.have("/a", "/b")
+        self.write("/b", b"saved here")
+        self.engine.sync_dirty_entries()
+        self.state.conn.execute("ALTER TABLE entries DROP COLUMN remote_stamp")
+        self.state._init_db()
+        self.assertEqual(self.state.get_entry("/a")["remote_stamp"].split()[0], "2")
+        with patch.object(self.cloud, "get_file", wraps=self.cloud.get_file) as get_file:
+            self.cloud.change("/a", name="c")
+            self.crawl()
+            self.cloud.change("/b", name="d")
+            self.assert_everywhere({"/c": b"/a", "/d": b"saved here"})
+        get_file.assert_not_called()
+
     def test_empty_file_of_an_older_version_is_downloaded(self):
         self.have("/a.json", "/really-empty")
         self.mirror.truncate("/a.json", 0)

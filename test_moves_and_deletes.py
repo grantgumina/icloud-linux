@@ -29,6 +29,8 @@ class FakeICloud:
     """
 
     service_root, _document_root, params = "https://drive", "https://docs", {}
+    # Not seen: whether answers to renames and moves have it apart from the name, as listings do, or not at all.
+    changes_have_extension = True
 
     def __init__(self):
         self.items = {
@@ -228,7 +230,7 @@ class FakeICloud:
             if changes["parent"] not in (TRASH_PARENT_ID, *self.items):
                 return {"items": [{"status": "DESTINATION_ID_INVALID"}]}
             if etag != self.etag(remote_id):
-                return {"items": [{**self._data(remote_id), "status": "ETAG_CONFLICT"}]}
+                return self._changed(remote_id, "ETAG_CONFLICT")
             if item["parent"] == TRASH_PARENT_ID and (what == "move" or item["type"] == "FILE"):
                 raise NotKnown("moving or deleting what was deleted, with its current etag")
             if what == "move" and item["parent"] == changes["parent"]:
@@ -244,7 +246,13 @@ class FakeICloud:
             if what == "move":
                 self.items[parent]["structure"] += 1
         self.log.append((what, path))
-        return {"items": [{**self._data(remote_id), "status": "OK"}]}
+        return self._changed(remote_id, "OK")
+
+    def _changed(self, remote_id, status):
+        data = {**self._data(remote_id), "status": status}
+        if not self.changes_have_extension:
+            data.pop("extension", None)
+        return {"items": [data]}
 
     def move_items_to_trash(self, remote_id, etag):
         return self._change("trash", remote_id, etag, parent=TRASH_PARENT_ID)

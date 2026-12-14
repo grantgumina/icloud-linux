@@ -4677,7 +4677,9 @@ class ICloudSyncEngine:
         by now: that is for the next check to see. A rename isn't refused for
         that, so whoever sends one has to look at what the answer says.
         """
-        needed = ("etag", "parentId", "name") + (() if self._is_directory_type(entry["type"]) else ("dateModified",))
+        is_folder = self._is_directory_type(entry["type"])
+        needed = ("etag", "parentId", "name") + (() if is_folder else ("size", "dateModified"))
+        name = target if what == "rename" else node.name
 
         def is_done():
             if what == "move":
@@ -4705,23 +4707,26 @@ class ICloudSyncEngine:
             items = answer.get("items") if isinstance(answer, dict) else None
             item = items[0] if items else {}
             status = item.get("status") or "OK"
+            is_gone = item.get("parentId") == TRASH_PARENT_ID or not item.get("etag")
             if "name" in item:
                 node.data.pop("extension", None)  # It may have none now.
             node.data.update(item)
+            if what != "delete" and (status == "OK" or not is_gone) and (
+                any(item.get(key) is None for key in needed)
+                # It isn't known whether this answer has that apart from the name, like others.
+                or (not is_folder and os.path.splitext(name)[1] and node.name != name and "extension" not in item)
+            ):
+                node.data.pop("extension", None)
+                node.data.update({"name": name, **self._ask([node])[entry["remote_drivewsid"]]})
             if status == "OK":
                 self._note_api_ok(started)
-                if what != "delete" and not all(map(item.get, needed)):
-                    node.data.update(self._ask([node])[entry["remote_drivewsid"]])
                 return
-            is_gone = item.get("parentId") == TRASH_PARENT_ID or not item.get("etag")
             if status != "ETAG_CONFLICT" or (is_gone and what != "delete"):
                 break
             if what == "delete":
                 if is_gone:
                     return
-                if not self._is_directory_type(entry["type"]) and not self._same_contents(
-                    entry, self._meta_of(entry, node)
-                ):
+                if not is_folder and not self._same_contents(entry, self._meta_of(entry, node)):
                     break
         raise RuntimeError("iCloud refused to %s it (%s)" % (what, status))
 

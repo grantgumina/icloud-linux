@@ -604,6 +604,20 @@ class SentMoveTests(UploadTestCase):
         self.assertEqual(self.cloud.log, [])
         self.settle()
 
+    def test_answers_without_an_extension(self):
+        self.have("/README.txt", "/b.txt", "/c", "/d.txt")
+        self.cloud.changes_have_extension = False
+        self.rename("/README.txt", "/dest/README")
+        self.rename("/c", "/c.txt")
+        self.rename("/b.txt", "/dest/b.txt")
+        self.rename("/f.txt", "/g.txt")
+        self.remove("/d.txt")
+        expected = self.local()
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.state.list_dirty_entries(), [])
+        self.assertEqual(self.cloud.tree(), expected)
+        self.assert_everywhere(expected)
+
     def test_sent_again_after_a_503(self):
         """Whether iCloud did it nonetheless isn't known. It might number names if it got some requests twice."""
         def hiccup_once(name, done):

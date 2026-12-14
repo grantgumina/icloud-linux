@@ -180,5 +180,78 @@ class InterruptedChangeTests(StartupTestCase):
         self.assert_everywhere({"/a": b"changed"})
 
 
+class UntrackedTests(StartupTestCase):
+    """What is in the folder without an entry, which a crash or an older version can leave."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/D/", "/D/x")
+        self.mirror.write("/D/lost", b"the only copy", 0)
+        self.mirror.write("/Lost/sub/y", b"y", 0)
+        self.expected = {"/D": None, "/D/x": b"/D/x"}
+        self.files = {"/D/lost": b"the only copy", "/Lost": None, "/Lost/sub": None, "/Lost/sub/y": b"y"}
+        self.restart()
+
+    def test_readable_and_not_uploaded(self):
+        self.assertEqual(self.read("/D/lost"), b"the only copy")
+        self.assertEqual(self.read("/Lost/sub/y"), b"y")
+        self.assertEqual(self.read("/D/nothing"), -errno.ENOENT)
+        self.engine.sync_dirty_entries()
+        self.check()
+        self.assertEqual(self.local(), {**self.expected, **self.files})
+        self.assertEqual(self.cloud.tree(), self.expected)
+
+    def test_renamed(self):
+        self.rename("/D/lost", "/D/found")
+        self.rename("/Lost", "/Found")
+        self.assert_everywhere({
+            **self.expected, "/D/found": b"the only copy", "/Found": None, "/Found/sub": None, "/Found/sub/y": b"y",
+        })
+
+    def test_renamed_over_another_file(self):
+        self.rename("/D/lost", "/D/x")
+        self.remove("/Lost")
+        self.assert_everywhere({"/D": None, "/D/x": b"the only copy"})
+
+    def test_removed_or_trashed(self):
+        for remove in (self.remove, self.trash):
+            with self.subTest(remove=remove.__name__):
+                for path, body in self.files.items():
+                    if body:
+                        self.mirror.write(path, body, 0)
+                remove("/D/lost")
+                remove("/Lost")
+                self.assert_everywhere(self.expected)
+        self.undo("/Lost")
+        self.undo("/D/lost")
+        self.assert_everywhere({**self.expected, **self.files})
+
+    def test_used_folder_is_uploaded_with_what_is_new_in_it(self):
+        self.write("/Lost/sub/new", b"new")
+        self.remove("/D/lost")
+        self.remove("/Lost/sub/y")
+        self.assert_everywhere({**self.expected, "/Lost": None, "/Lost/sub": None, "/Lost/sub/new": b"new"})
+
+    def test_kept_when_icloud_has_something_with_its_name(self):
+        self.cloud.add("/D/lost", b"theirs")
+        self.cloud.add("/Lost", b"a file")
+        self.crawl()
+        copies = sorted(path for path in self.local() if ".local-conflict-" in path)
+        self.assertEqual(len(copies), 4)
+        self.assert_everywhere({
+            **self.expected, "/D/lost": b"theirs", "/Lost": b"a file",
+            copies[0]: b"the only copy", copies[1]: None, copies[2]: None, copies[3]: b"y",
+        })
+
+    def test_rebuilt_state_makes_no_copies_of_what_icloud_has(self):
+        self.have_placeholders("/D/z")
+        self.remove("/D/lost")
+        self.remove("/Lost")
+        for entry in self.state.list_entries():
+            self.state.remove_entry(entry["path"])
+        self.crawl()
+        self.assert_everywhere({**self.expected, "/D/z": b"/D/z"})
+
+
 if __name__ == "__main__":
     unittest.main()

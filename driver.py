@@ -1660,11 +1660,51 @@ class ICloudSyncEngine:
             self.logger.warning("Could not look for items that are not being synced: %s", exc)
         if found:
             self.logger.warning(
-                "%s items in the iCloud folder are not being synced (copy them to a new name to upload them): %s",
+                "%s items in the iCloud folder are not being synced (rename or copy them to upload them): %s",
                 len(found),
                 ", ".join(found[:20]),
             )
         return found
+
+    def track_untracked(self, path, with_contents=True):
+        """Track what the mirror has at *path* as something new, and return its entry.
+
+        A crash, or a save that older versions failed to finish, can leave
+        something there without one. The caller holds state.lock.
+        """
+        found = [path]
+        while found:
+            current = found.pop()
+            if self.state.get_entry(current) or not self.mirror.exists(current):
+                continue
+            stats = self.mirror.stat_local(current)
+            is_folder = self.mirror.is_dir(current)
+            self.state.upsert_entry(
+                {
+                    "path": current,
+                    "type": "folder" if is_folder else "file",
+                    "parent_path": os.path.dirname(current),
+                    "size": 0 if is_folder else stats.st_size,
+                    "mtime": int(stats.st_mtime),
+                    "hydrated": True,
+                    "dirty": True,
+                    "synced_path": None,
+                }
+            )
+            if is_folder and with_contents:
+                found += [current + "/" + name for name in self.mirror.listdir(current)]
+        return self.state.get_entry(path)
+
+    def _track_in_the_way(self, meta):
+        """Track what the mirror has at the path of *meta*, a new item on iCloud, so that it isn't lost."""
+        path = meta["path"]
+        if not self.mirror.exists(path):
+            return None
+        if meta["type"] == "file" and int(self.mirror.stat_local(path).st_mtime) == meta["mtime"]:
+            return None  # That is a placeholder or a download of this very file.
+        if self.mirror.is_dir(path) and self._is_directory_type(meta["type"]):
+            return None
+        return self.track_untracked(path)
 
     def _reconcile_persistent_cache(self):
         self._forget_desktop_trash_entries()
@@ -2453,6 +2493,8 @@ class ICloudSyncEngine:
 
         if existing is None or existing["path"] != meta["path"]:
             occupant = self.state.get_entry(meta["path"])
+            if occupant is None:
+                occupant = self._track_in_the_way(meta)
             if occupant and occupant["tombstone"]:
                 self.state.set_aside_deletes(meta["path"])
             elif occupant:
@@ -4075,7 +4117,8 @@ class ICloudSyncEngine:
         parent_path = os.path.dirname(path) or "/"
         if parent_path == "/":
             return self.drive.root
-        parent_entry = self.state.get_entry(parent_path)
+        with self.state.lock:
+            parent_entry = self.state.get_entry(parent_path) or self.track_untracked(parent_path, with_contents=False)
         if not parent_entry:
             return None
         if parent_entry["dirty"]:
@@ -4263,7 +4306,8 @@ class ICloudFS(Fuse):
             return -errno.EACCES
         if not self._mutation_allowed("unlink", oldpath):
             return -errno.EACCES
-        entry = self.state.get_entry(oldpath)
+        with self.state.lock:
+            entry = self.state.get_entry(oldpath) or self.sync_engine.track_untracked(oldpath)
         if not entry:
             return -errno.ENOENT
 
@@ -4493,6 +4537,10 @@ class ICloudFS(Fuse):
             }
         )
         self.state.queue_op("mkdir" if entry_type == "folder" else "create", path)
+
+    def _is_untracked_file(self, path):
+        """Say whether a file is here that isn't being synced (see track_untracked()). The caller holds state.lock."""
+        return not self.state.get_entry(path) and os.path.isfile(self.mirror.local_path(path))
 
     def _mutation_allowed(self, operation, *paths):
         if self.sync_engine is None:
@@ -4833,7 +4881,8 @@ class ICloudFS(Fuse):
         if not self.state.get_entry(path):
             if flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_TRUNC):
                 return self.create(path, 0o644, flags)
-            return -errno.ENOENT
+            with self.state.lock:
+                return 0 if self._is_untracked_file(path) else -errno.ENOENT
 
         entry = self.state.get_entry(path)
         if (
@@ -4932,7 +4981,12 @@ class ICloudFS(Fuse):
                 return self.mirror.read(path, size, offset)
             except OSError as exc:
                 return -(exc.errno or errno.EIO)
-        if not entry or entry["type"] != "file" or entry["tombstone"]:
+        if not entry:
+            with self.state.lock:
+                if self._is_untracked_file(path):
+                    return self._local_only_errno("read", path, lambda: self.mirror.read(path, size, offset))
+            return -errno.ENOENT
+        if entry["type"] != "file" or entry["tombstone"]:
             return -errno.ENOENT
 
         try:
@@ -5089,10 +5143,10 @@ class ICloudFS(Fuse):
         try:
             with self.state.lock:
                 entry = self.state.get_entry(path)
-                if not entry:
+                if not entry and not self.mirror.is_dir(path):
                     return -errno.ENOENT
                 self.mirror.remove_dir(path)
-                if entry["remote_drivewsid"]:
+                if entry and entry["remote_drivewsid"]:
                     self.state.mark_tombstone(path)
                     self.state.queue_op("delete", path)
                 else:
@@ -5115,11 +5169,13 @@ class ICloudFS(Fuse):
         try:
             with self.state.lock:
                 entry = self.state.get_entry(path)
-                if not entry:
+                if not entry and not self._is_untracked_file(path):
                     return -errno.ENOENT
                 if self.mirror.exists(path):
                     self.mirror.remove_file(path)
-                if self.state.inherit_identity(entry):
+                if not entry:
+                    pass
+                elif self.state.inherit_identity(entry):
                     pass
                 elif entry["remote_drivewsid"]:
                     self.state.mark_tombstone(path)
@@ -5161,7 +5217,7 @@ class ICloudFS(Fuse):
             # One step for the uploader, which takes a file that is missing for
             # a deleted one, and for a check, which may add something to a folder.
             with state.lock:
-                entry = state.get_entry(oldpath)
+                entry = state.get_entry(oldpath) or sync_engine.track_untracked(oldpath)
                 if not entry or not self.mirror.is_dir(os.path.dirname(newpath)):
                     return -errno.ENOENT
                 is_directory = sync_engine._is_directory_type(entry["type"])

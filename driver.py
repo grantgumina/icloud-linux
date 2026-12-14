@@ -2022,9 +2022,18 @@ class ICloudSyncEngine:
         request_started = time.monotonic()
         listed_at = time.time()
 
+        def find(children):
+            # Other files in the folder that this shows to be current don't each need such a check.
+            known = {entry["remote_drivewsid"]: entry for entry in self.state.list_children(parent_path)}
+            for child in children:
+                meta = self._node_to_meta(child, parent_path.rstrip("/") + "/" + child.name)
+                if self._is_unchanged_file(meta, known.get(meta["remote_drivewsid"])):
+                    self._note_listed(meta["remote_drivewsid"], listed_at)
+            return next((child for child in children if child.name == name), None)
+
         def check():
             # The check of another file in the folder may have been waiting before this one.
-            return None if listed_recently() else self._refresh_child_meta(parent_path, name)
+            return None if listed_recently() else self._refresh_child_meta(parent_path, name, find=find)
 
         try:
             future = self.revalidate_executor.submit(check)
@@ -2584,7 +2593,7 @@ class ICloudSyncEngine:
         skipped_dirs = set()
         for meta in snapshot.values():
             try:
-                if self._is_unchanged_file(meta):
+                if self._is_unchanged_file(meta, self.state.get_entry_by_remote_id(meta["remote_drivewsid"])):
                     # Nearly all are, and programs shouldn't have to wait for those.
                     if meta.get("listed_at"):
                         self._note_listed(meta["remote_drivewsid"], meta["listed_at"])
@@ -2622,8 +2631,7 @@ class ICloudSyncEngine:
             short_error(exc),
         )
 
-    def _is_unchanged_file(self, meta):
-        entry = self.state.get_entry_by_remote_id(meta["remote_drivewsid"])
+    def _is_unchanged_file(self, meta, entry):
         return (
             entry is not None
             and meta["type"] == "file"
@@ -4390,15 +4398,8 @@ class ICloudSyncEngine:
         parent = parent or self._remote_node_for_path(parent_path)
         if parent is None:
             raise RuntimeError(f"Missing remote parent: {parent_path}")
-        listed_at = time.time()
         children = parent.get_children(force=True)
         self._check_not_deleted(parent)
-        if self.revalidate_on_open:
-            # The files it shows to be current don't each need such a check when they are opened.
-            for child in children:
-                meta = self._node_to_meta(child, parent_path.rstrip("/") + "/" + child.name)
-                if self._is_unchanged_file(meta):
-                    self._note_listed(meta["remote_drivewsid"], listed_at)
         if find is None:
             child = next((child for child in children if child.name == child_name), None)
         else:

@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 from driver import ICloudFS, ICloudSyncEngine, LocalMirror, SyncState, is_desktop_trash_path, path_allowed
 from pyicloud.exceptions import PyiCloudAPIResponseException, PyiCloudFailedLoginException
@@ -862,7 +862,7 @@ class RevalidateOnOpenTests(unittest.TestCase):
 
         self.assertEqual(self.fs.open(self.PATH, os.O_RDONLY), 0)
 
-        self.engine._refresh_child_meta.assert_called_once_with("/docs", "a.txt")
+        self.engine._refresh_child_meta.assert_called_once_with("/docs", "a.txt", find=ANY)
         self.assertEqual(self.fs.read(self.PATH, 100, 0), b"new")
         entry = self.state.get_entry(self.PATH)
         self.assertTrue(entry["hydrated"])
@@ -898,7 +898,7 @@ class RevalidateOnOpenTests(unittest.TestCase):
     def test_metadata_timeout_serves_cached_copy(self):
         release = threading.Event()
 
-        def hang(*_args):
+        def hang(*_args, **_kwargs):
             release.wait(5)
             return self._remote(etag="etag-2")
 
@@ -927,7 +927,7 @@ class RevalidateOnOpenTests(unittest.TestCase):
         answer = threading.Event()
         calls = []
 
-        def hang(_parent, name):
+        def hang(_parent, name, **_kwargs):
             calls.append(name)
             answer.wait(10)
             return self._remote()

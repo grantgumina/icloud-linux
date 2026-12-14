@@ -1462,6 +1462,8 @@ class ICloudSyncEngine:
         # {drivewsid: contents version} of files whose complete download is
         # empty, whatever size iCloud reports.
         self.empty_downloads = {}
+        # Ids of folders that the last complete crawl did not find, although iCloud still had them.
+        self.folders_not_found = set()
         # {drivewsid: (path, etag)} of items that could not be applied here.
         self.not_applied = {}
         self.retired_lock = threading.Lock()
@@ -2408,7 +2410,12 @@ class ICloudSyncEngine:
         """
         with self.apply_lock:
             applied = self._apply_listed(snapshot, crawl_started_at)
-            self._apply_crawl_deletions(set(snapshot), applied, crawl_started_at, crawl)
+        complete = crawl is None or crawl.get("complete", True)
+        # This sends requests, so not while holding the lock. The deletions
+        # below look at each entry again.
+        moved = self._folders_moved_meanwhile(snapshot) if complete else ()
+        with self.apply_lock:
+            self._apply_crawl_deletions(set(snapshot), applied, crawl_started_at, crawl, moved)
         if crawl is not None and applied["failed"]:
             crawl["items_failed"] = applied["failed"]
         if crawl_started_at is not None:
@@ -2587,8 +2594,43 @@ class ICloudSyncEngine:
                     self.mirror.rename_path(newpath, oldpath)
                 raise
 
-    def _apply_crawl_deletions(self, remote_ids, applied, crawl_started_at, crawl):
-        """Remove what a complete crawl did not find. The caller holds apply_lock."""
+    def _crawl_looks_for(self, entry):
+        """Say whether a crawl lists the folder that iCloud has *entry* in."""
+        return self._crawl_wants(os.path.dirname(entry["synced_path"] or entry["path"]))
+
+    def _folders_moved_meanwhile(self, remote_ids):
+        """Return where the folders were that a complete crawl did not find, but that iCloud still has.
+
+        One that is moved during a crawl can be in neither folder's listing.
+        The next crawl finds it. If that doesn't either, it was moved to where
+        crawls don't look (see _crawl_wants()), and counts as gone.
+        """
+        missing = {
+            entry["synced_path"] or entry["path"]: entry
+            for entry in self.state.list_entries()
+            if self._is_directory_type(entry["type"])
+            and entry["remote_drivewsid"]
+            and entry["remote_drivewsid"] not in remote_ids
+            and not is_desktop_trash_path(entry["path"])
+            and self._crawl_looks_for(entry)
+        }
+        # What is in a missing folder went with that.
+        unsure = [entry for path, entry in missing.items() if os.path.dirname(path) not in missing]
+        moved = {}
+        for start in range(0, len(unsure), self.FOLDERS_PER_REQUEST):
+            if self.stop_event.is_set():
+                raise CrawlAborted("stopping")
+            nodes = [self._node_from_entry(entry) for entry in unsure[start:start + self.FOLDERS_PER_REQUEST]]
+            answers = self._request_folders(nodes)
+            for entry in unsure[start:start + self.FOLDERS_PER_REQUEST]:
+                remote_id = entry["remote_drivewsid"]
+                if not self._answer_says_gone(answers.get(remote_id, {})):
+                    moved[remote_id] = entry["synced_path"] or entry["path"]
+        seen_before, self.folders_not_found = self.folders_not_found, set(moved)
+        return [path for remote_id, path in moved.items() if remote_id not in seen_before]
+
+    def _apply_crawl_deletions(self, remote_ids, applied, crawl_started_at, crawl, moved=()):
+        """Remove what a complete crawl did not find, except in the folders *moved*. The caller holds apply_lock."""
         if crawl is not None and not crawl.get("complete", True):
             # Anything under a folder that could not be listed is missing from
             # the snapshot but may still exist remotely. Only a complete crawl
@@ -2610,7 +2652,10 @@ class ICloudSyncEngine:
                 entry = self.state.get_entry_by_remote_id(remote_id)
                 if entry is None or is_desktop_trash_path(entry["path"]):
                     continue
-                if self._is_syncing(entry["path"]):
+                if self._is_syncing(entry["path"]) or not self._crawl_looks_for(entry):
+                    continue
+                place = (entry["synced_path"] or entry["path"]) + "/"
+                if any(place.startswith(folder + "/") for folder in moved):
                     continue
                 synced_at = entry.get("last_synced_at")
                 if (
@@ -3339,17 +3384,22 @@ class ICloudSyncEngine:
         answers = self._request_folders(list(nodes.values()))
         self._note_api_ok(started)
         listed = self._folder_children(answers)
-        unlisted, parents = [], set()
+        unlisted, parents, gone, applied = [], set(), [], []
         for path, node in nodes.items():
             remote_id = node.data["drivewsid"]
             if path != "/" and self._answer_says_gone(answers.get(remote_id, {})):
                 if answers[remote_id].get("parentId") == TRASH_PARENT_ID:
-                    self._remove_gone_folder(path, remote_id, listed_at)
+                    gone.append((path, remote_id))
                 else:
                     # An unknown id: believe it only if the parent doesn't list the folder either.
                     parents.add(os.path.dirname(path) or "/")
             elif remote_id in listed:
-                unlisted += self._apply_folder_listing(path, remote_id, listed[remote_id], listed_at)
+                applied.append(self._apply_folder_listing(path, remote_id, listed[remote_id], listed_at))
+        # Only now, as what left one of them may have been moved to another.
+        for path, remote_id in gone:
+            self._remove_gone_folder(path, remote_id, listed_at)
+        for listing in applied:
+            unlisted += self._remove_unlisted(*listing, listed_at)
         for start in range(0, len(unlisted), self.FOLDERS_PER_REQUEST):
             if self.stop_event.is_set():
                 return
@@ -3393,14 +3443,11 @@ class ICloudSyncEngine:
         self._log_sync("folder-refreshed", path=path, removed=1, samples=[os.path.basename(path)])
 
     def _apply_folder_listing(self, path, remote_id, children, listed_at):
-        """Apply one folder's listing; return the paths of folders that it no longer has."""
-        unlisted = []
+        """Add and update what is in one folder's listing; return the arguments for _remove_unlisted()."""
+        snapshot, applied = {}, None
         with self.apply_lock:
-            # It may have been moved, renamed or deleted during the request.
-            current = self._synced_folder(path)
-            if path != "/" and (current is None or current["remote_drivewsid"] != remote_id):
-                return unlisted
-            snapshot = {}
+            if not self._is_still_at(path, remote_id):
+                return path, remote_id, snapshot, applied
             for child in children:
                 child_path = path.rstrip("/") + "/" + child.name
                 if not is_desktop_trash_path(child_path):
@@ -3408,6 +3455,19 @@ class ICloudSyncEngine:
                     meta["listed_at"] = listed_at
                     snapshot[meta["remote_drivewsid"]] = meta
             applied = self._apply_listed(snapshot, int(listed_at))
+        return path, remote_id, snapshot, applied
+
+    def _is_still_at(self, path, remote_id):
+        """Say whether a folder has not been moved, renamed or deleted since it was listed."""
+        current = self._synced_folder(path)
+        return path == "/" or (current is not None and current["remote_drivewsid"] == remote_id)
+
+    def _remove_unlisted(self, path, remote_id, snapshot, applied, listed_at):
+        """Remove the files that a folder's listing no longer has; return the paths of such folders."""
+        unlisted = []
+        with self.apply_lock:
+            if applied is None or not self._is_still_at(path, remote_id):
+                return unlisted
             for entry in self.state.list_children(path):
                 if entry["remote_drivewsid"] in snapshot or is_desktop_trash_path(entry["path"]):
                     continue

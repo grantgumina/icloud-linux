@@ -4,7 +4,7 @@ import errno
 import os
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import test_placeholders
 from driver import TRASH_PARENT_ID
@@ -302,6 +302,96 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
         self.assert_everywhere(
             {"/a": b"/a", "/x": None, "/x/made": None, "/x/made/new": b"new too", "/x/new": b"new"}, passes=3
         )
+
+
+class NotListedTests(ConcurrencyTestCase):
+    """What a check doesn't find isn't always deleted on iCloud."""
+
+    def move_on_icloud(self, path, folder):
+        item = self.cloud.items[self.cloud.find(path)]
+        item.update(parent=self.cloud.find(folder), structure=item["structure"] + 1)
+
+    def check_while(self, path, action):
+        """Run a crawl, and do *action* when that has listed the folder at *path*."""
+        remote_id, answer = self.cloud.find(path), self.cloud.get_node_data
+
+        def get_node_data(asked, *args):
+            data = answer(asked, *args)
+            if asked == remote_id:
+                action()
+            return data
+
+        with patch.object(self.engine, "_list_ahead", return_value=({}, None)), \
+                patch.object(self.cloud, "get_node_data", get_node_data):
+            snapshot = self.engine._crawl_remote_snapshot()
+        return self.engine._apply_remote_snapshot(snapshot)
+
+    def test_folders_outside_sync_paths(self):
+        self.have("/A/", "/A/x", "/B/", "/B/x", "/B/sub/", "/B/sub/edited")
+        self.write("/B/sub/edited", b"mine")
+        self.engine.sync_paths = ["/A"]
+        for _ in range(3):
+            self.check()
+        self.assertEqual(self.local(), {**self.cloud.tree(), "/B/sub/edited": b"mine"})
+        self.engine.sync_paths = None
+        self.assert_everywhere({
+            "/A": None, "/A/x": b"/A/x", "/B": None, "/B/x": b"/B/x", "/B/sub": None, "/B/sub/edited": b"mine",
+        })
+
+    def test_folder_moved_to_where_checks_do_not_look(self):
+        self.have("/A/", "/A/sub/", "/A/sub/x", "/B/")
+        self.engine.sync_paths = ["/A"]
+        self.move_on_icloud("/A/sub", "/B")
+        self.check()
+        self.check()
+        self.assertEqual(self.local(), {"/A": None, "/B": None})
+
+    def test_folder_moved_during_the_crawl(self):
+        self.have("/A/", "/B/", "/B/sub/", "/B/sub/x", "/B/sub/y", "/B/sub/deeper/", "/B/sub/deeper/z")
+        self.write("/B/sub/x", b"mine")
+        before = self.local()
+        self.check_while("/A", lambda: self.move_on_icloud("/B/sub", "/A"))
+        self.assertEqual(self.local(), before)
+        self.check()
+        self.assertTrue(self.is_downloaded("/A/sub/y"))
+        self.assert_everywhere({
+            "/A": None, "/A/sub": None, "/A/sub/deeper": None, "/A/sub/deeper/z": b"/B/sub/deeper/z",
+            "/A/sub/x": b"mine", "/A/sub/y": b"/B/sub/y", "/B": None,
+        })
+
+    def test_nothing_is_removed_if_icloud_cannot_be_asked(self):
+        self.have("/A/", "/A/x", "/f")
+        self.delete_on_icloud("/A")
+        self.delete_on_icloud("/f")
+        snapshot = self.engine._crawl_remote_snapshot()
+        with patch.object(self.engine, "_request_folders", side_effect=ConnectionError("offline")):
+            with self.assertRaises(ConnectionError):
+                self.engine._apply_remote_snapshot(snapshot)
+        self.assertEqual(self.local(), {"/A": None, "/A/x": b"/A/x", "/f": b"/f"})
+        self.assertFalse(self.engine.apply_lock.locked())
+        self.assert_everywhere({})
+
+    def test_moved_between_two_opened_folders(self):
+        for folders in (["/A", "/B"], ["/B", "/A"]):
+            with self.subTest(folders=folders):
+                self.have("/A/", "/B/", "/A/x", "/A/sub/", "/A/sub/y")
+                self.move_on_icloud("/A/x", "/B")
+                self.move_on_icloud("/A/sub", "/B")
+                self.engine._refresh_folders(folders)
+                moved = {"/A": None, "/B": None, "/B/x": b"/A/x", "/B/sub": None, "/B/sub/y": b"/A/sub/y"}
+                self.assertEqual(self.local(), moved)
+                self.assertTrue(self.is_downloaded("/B/x"))
+                self.assert_everywhere(moved)
+                self.remove("/A")
+                self.remove("/B")
+                self.assert_everywhere({})
+
+    def test_moved_out_of_an_opened_folder_that_was_deleted(self):
+        self.have("/A/", "/A/x", "/A/y", "/B/")
+        self.move_on_icloud("/A/x", "/B")
+        self.delete_on_icloud("/A")
+        self.engine._refresh_folders(["/A", "/B"])
+        self.assertEqual(self.local(), {"/B": None, "/B/x": b"/A/x"})
 
 
 class DownloadTests(ConcurrencyTestCase):

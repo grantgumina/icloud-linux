@@ -708,6 +708,11 @@ class FirstRunTests(EngineTestCase):
 class RemoteFolderDeletionTests(EngineTestCase):
     """A complete crawl shows a folder was deleted remotely."""
 
+    def setUp(self):
+        super().setUp()
+        # iCloud is asked about folders that the crawl did not find.
+        self.engine._request_folders = lambda nodes: {node.data["drivewsid"]: {"status": "ID_INVALID"} for node in nodes}
+
     def add_deleted_folder_with_local_changes(self):
         self.add_local_entry("/Keep.txt", "file", "file-keep")
         self.add_local_entry("/A", "folder", "folder-a")

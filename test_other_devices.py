@@ -15,8 +15,8 @@ THEIRS = test_concurrent_changes.THEIRS
 class OtherDeviceTestCase(test_concurrent_changes.ConcurrencyTestCase):
     def move_on_icloud(self, path, new_path):
         folder, name = os.path.split(new_path)
-        item = self.cloud.items[self.cloud.find(path)]
-        item.update(parent=self.cloud.find(folder), name=name, structure=item["structure"] + 1)
+        renamed = {"name": name} if name != os.path.basename(path) else {}
+        self.cloud.change(path, parent=self.cloud.find(folder), **renamed)
 
 
 class RenamedFolderTests(OtherDeviceTestCase):
@@ -261,9 +261,10 @@ class FolderThatCannotBeListedTests(OtherDeviceTestCase):
         post, asked = type(self.cloud).post, []
 
         def fail(url, json=None, **kwargs):
-            if isinstance(json, list):
-                asked.append(len(json))
-                if self.bad in [item["drivewsid"] for item in json]:
+            about = json["items"] if "retrieveItemDetails" in url and isinstance(json, dict) else json
+            if isinstance(about, list):
+                asked.append(len(about))
+                if self.bad in [item["drivewsid"] for item in about]:
                     raise failure
             return post(self.cloud, url, json=json, **kwargs)
 
@@ -448,7 +449,7 @@ class DeletedFolderWithChangesTests(OtherDeviceTestCase):
             self.move_on_icloud("/A/x", "/A/x-final")
             self.change_on_icloud("/A/x-final")
             self.write("/x", b"mine")
-            self.assert_contents(b"mine", *new)
+            self.assert_contents(b"mine", THEIRS, *new)
 
 
 class DeletedFileTests(OtherDeviceTestCase):
@@ -605,7 +606,7 @@ class BothChangedTests(OtherDeviceTestCase):
         """That changes the etag too, but not the half of it for the contents."""
         for sync in self.each_order():
             for path in ("/a", "/b"):
-                self.cloud.items[self.cloud.find(path)]["structure"] += 1
+                self.cloud.change(path)
             self.write("/a", b"mine")
             self.rename("/b", "/c")
             sync()

@@ -28,8 +28,8 @@ class UnchangedOnICloudTests(StartupTestCase):
         """Have iCloud give *body* for a file it reports another size for, as for packages."""
         package = self.cloud.find(path)
         get_file = self.cloud.get_file
-        self.cloud.get_file = Mock(side_effect=lambda remote_id, *args, **kwargs: (
-            Mock(iter_content=lambda size: iter([body])) if remote_id == package else get_file(remote_id)
+        self.cloud.get_file = Mock(side_effect=lambda document_id, *args, **kwargs: (
+            Mock(iter_content=lambda size: iter([body])) if self.cloud.file_id(document_id) == package else get_file(document_id)
         ))
 
     def check_and_download(self):
@@ -67,8 +67,7 @@ class UnchangedOnICloudTests(StartupTestCase):
 
     def test_renamed_on_icloud(self):
         self.have("/a", "/D/")
-        item = self.cloud.items[self.cloud.find("/a")]
-        item.update(name="b", parent=self.cloud.find("/D"), structure=item["structure"] + 1)
+        self.cloud.change("/a", name="b", parent=self.cloud.find("/D"))
         self.check()
         self.assertEqual(self.local(), {"/D": None, "/D/b": b"/a"})
         self.assertTrue(self.is_downloaded("/D/b"))
@@ -186,7 +185,7 @@ class InterruptedChangeTests(StartupTestCase):
             self.fs.rename("/A", "/B")
 
         def rename_on_icloud():
-            self.cloud.items[self.cloud.find("/A")]["name"] = "B"
+            self.cloud.change("/A", name="B")
             self.check()
 
         def conflict():
@@ -509,7 +508,7 @@ class UnfinishedFolderRenameTests(StartupTestCase):
         self.have_placeholders("/New")
         with patch.object(self.mirror, "remove_tree", side_effect=SystemExit), self.assertRaises(SystemExit):
             del self.cloud.items[self.cloud.find("/New")]
-            self.cloud.items[self.cloud.find("/Old")].update(name="New", structure=2)
+            self.cloud.change("/Old", name="New")
             self.crawl()
         self.restart()
         self.assert_everywhere({"/New": None, "/New/a": b"/Old/a"})
@@ -517,7 +516,7 @@ class UnfinishedFolderRenameTests(StartupTestCase):
     def test_untracked_folder_with_the_new_name(self):
         self.have("/Old/", "/Old/a")
         self.mirror.write("/New/a", b"the only copy", 0)
-        self.cloud.items[self.cloud.find("/Old")].update(name="New", structure=2)
+        self.cloud.change("/Old", name="New")
         self.crawl()
         copy = next(path for path in self.local() if ".local-conflict-" in path)
         self.assert_everywhere({

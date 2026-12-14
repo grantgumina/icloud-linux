@@ -215,6 +215,42 @@ class CheckedJustBeforeItIsReplacedTests(UploadTestCase):
         self.assertEqual(self.cloud.log, [("update", "/A/a")])
 
 
+    def test_deleted_just_before_the_new_contents_arrive(self):
+        """iCloud puts them in the file in its trash, which can only be seen afterwards."""
+        self.have("/D/", "/D/a", "/T/", "/b", "/c")
+        commit, details = self.cloud.commit, self.cloud.details
+
+        def delete_folder(path):
+            self.cloud.change(path, parent=self.cloud.find("/T"))
+            self.delete_on_icloud("/T")
+
+        for path, delete, answers_lost in (
+            ("/D/a", self.delete_on_icloud, 0), ("/b", self.delete_on_icloud, 2), ("/c", delete_folder, 0),
+        ):
+            with self.subTest(path=path):
+                def delete_first(command):
+                    self.cloud.commit = commit
+                    delete(path)
+                    self.cloud.details = answer
+                    return commit(command)
+
+                def answer(ids, lost=[None] * answers_lost):
+                    if lost:
+                        lost.pop()
+                        raise ConnectionError("lost")
+                    return details(ids)
+
+                self.write(path, b"mine")
+                self.cloud.commit = delete_first
+                self.engine.sync_dirty_entries()
+                self.engine.unanswered = {key: (1, 0) for key in self.engine.unanswered}  # Some time passes.
+                for sent in self.engine.sent_unchecked.values():
+                    sent["ask_at"] = 0
+                self.engine.sync_dirty_entries()
+                self.settle()
+                self.assertEqual(self.cloud.tree()[path], b"mine")
+
+
 class NoDetailsTests(UploadTestCase):
     """iCloud may not give details of everything it lists: that doesn't mean it was deleted."""
 

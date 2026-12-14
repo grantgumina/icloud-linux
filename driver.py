@@ -1689,8 +1689,9 @@ class ICloudSyncEngine:
         # Ids of deleted folders that kept the last upload pass from sending what is in them.
         self.folders_found_deleted = set()
         # {iCloud id: {"since": when it was sent, "ask_at": not before
-        # (monotonic)}} of what was sent since it was last checked that no
-        # folder above it was deleted. Protected by state.lock.
+        # (monotonic), "replaced": whether it is a file that got new contents}}
+        # of what was sent since it was last checked that neither that file nor
+        # a folder above it was deleted. Protected by state.lock.
         self.sent_unchecked = {}
         # {iCloud id: (how often, when to ask again (monotonic))} of folders that
         # iCloud gave no answer about when it was asked whether they were deleted.
@@ -4138,9 +4139,10 @@ class ICloudSyncEngine:
                 self.track_untracked(path)
         return self.state.has_unsynced_descendants(folder)
 
-    def _note_sent(self, remote_drivewsid):
+    def _note_sent(self, remote_drivewsid, replaced=False):
         """Note that something was added, changed or moved on iCloud, before that is recorded. The caller holds state.lock."""
-        self.sent_unchecked.setdefault(remote_drivewsid, {"since": int(time.time()), "ask_at": 0})
+        sent = self.sent_unchecked.setdefault(remote_drivewsid, {"since": int(time.time()), "ask_at": 0, "replaced": False})
+        sent["replaced"] = sent["replaced"] or replaced
 
     def _unchecked_to_ask(self):
         """Return the ids of what was sent, but not checked since, if it is time for that."""
@@ -4168,7 +4170,8 @@ class ICloudSyncEngine:
         iCloud accepts changes there, but nobody would see them. A full check
         is started instead: it finds what is elsewhere on iCloud by now, and has
         the folder created again for what is new in it, like what was sent to
-        it since the last time this was called.
+        it since the last time this was called. A file that was deleted just
+        before its new contents arrived is sent again as a new one.
 
         If iCloud can't say whether a folder was deleted, that doesn't keep
         anything from being sent. It is asked again later, with *ask_again*.
@@ -4176,14 +4179,21 @@ class ICloudSyncEngine:
         to_ask = self._unchecked_to_ask()
         with self.state.lock:
             sent = self._entries_on_icloud(to_ask)
-        deleted, unsure = self._deleted_folders(
-            [entry["path"] for entry in entries] + [entry["synced_path"] or "/" for entry in [*entries, *sent]], ask_again
+            replaced = [entry for entry in sent if self.sent_unchecked[entry["remote_drivewsid"]]["replaced"]]
+        deleted, unsure, gone = self._deleted_folders(
+            [entry["path"] for entry in entries] + [entry["synced_path"] or "/" for entry in [*entries, *sent]],
+            ask_again,
+            replaced,
         )
         unsure = tuple((folder["synced_path"] or folder["path"]) + "/" for folder in unsure)
         with self.state.lock:
             for folder in deleted:
                 self._send_unchecked_again(folder)
-            unchecked = {entry["remote_drivewsid"] for entry in sent if entry["synced_path"].startswith(unsure)}
+            for entry in self._entries_on_icloud(entry["remote_drivewsid"] for entry in gone):
+                if not is_placeholder(entry):
+                    self._retire_remote_id(entry["remote_drivewsid"])
+                    self.state.clear_remote_identity(entry["path"])
+            unchecked = {entry["remote_drivewsid"] for entry in sent if (entry["synced_path"] + "/").startswith(unsure)}
             for remote_id in to_ask:
                 if remote_id in unchecked:
                     ask_at = min((ask_at for _failures, ask_at in self.unanswered.values()), default=0)
@@ -4207,11 +4217,12 @@ class ICloudSyncEngine:
                 left.append(entry)
         return left
 
-    def _deleted_folders(self, paths, ask_again):
-        """Find the folders that *paths* are in, here or on iCloud.
+    def _deleted_folders(self, paths, ask_again, files):
+        """Find the folders that *paths* are in, here or on iCloud, and look at those and at *files*.
 
-        Returns those that are in iCloud's trash, and those for which that
-        isn't known (see _ask_if_deleted()).
+        Returns the folders that are in iCloud's trash, the folders and files
+        for which that isn't known (see _ask_if_deleted()), and the files that
+        are in the trash.
         """
         places, folders = set(map(os.path.dirname, paths)), {}
         while places:
@@ -4223,13 +4234,18 @@ class ICloudSyncEngine:
             places = {os.path.dirname(place) for place in places}
         for remote_id in self.unanswered if ask_again else ():
             folder = self.state.get_entry_by_remote_id(remote_id)
-            if folder:
+            if folder and self._is_directory_type(folder["type"]):
                 folders[remote_id] = folder
         _answers, in_trash, unsure = self._look_up(
-            [self._node_from_entry(folder) for folder in folders.values()],
+            [self._node_from_entry(entry) for entry in [*folders.values(), *files]],
             lambda nodes: self._ask_if_deleted(nodes, ask_again),
         )
-        return [[folder for remote_id, folder in folders.items() if remote_id in ids] for ids in (in_trash, unsure)]
+        return [
+            [entry for entry in wanted if entry["remote_drivewsid"] in ids]
+            for wanted, ids in (
+                (folders.values(), in_trash), ([*folders.values(), *files], unsure), (files, in_trash),
+            )
+        ]
 
     def _look_up(self, nodes, ask):
         """Ask iCloud about *nodes* and all the folders above them, wherever they are by now, with *ask*.
@@ -4409,7 +4425,7 @@ class ICloudSyncEngine:
         self.unanswered[remote_id] = (failures, time.monotonic() + wait)
         folder = self.state.get_entry_by_remote_id(remote_id)
         self.logger.warning(
-            "Could not ask iCloud whether the folder %s was deleted (%s): changes in it are sent anyway",
+            "Could not ask iCloud whether %s was deleted (%s): changes in it are sent anyway",
             folder["path"] if folder else remote_id,
             _error_summary(exc),
         )
@@ -4944,7 +4960,7 @@ class ICloudSyncEngine:
                     latest = None  # Something else took its place, so it was deleted.
             if self._is_anothers(meta["remote_drivewsid"], latest):
                 raise RuntimeError("its name is still taken on iCloud")
-            self._note_sent(meta["remote_drivewsid"])
+            self._note_sent(meta["remote_drivewsid"], replaced=bool(entry["remote_drivewsid"]))
             if latest is None and not entry["remote_drivewsid"]:
                 if is_ours:
                     self._log_sync("deleted-while-sent", path=entry["path"])

@@ -680,6 +680,14 @@ class SyncState:
             ).fetchall()
         return [self._decode_entry(dict(row)) for row in rows]
 
+    def list_synced_in(self, folder):
+        """Return the entries of what iCloud has in the folder that it has at *folder*."""
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT * FROM entries WHERE synced_path >= ? AND synced_path < ?", self._inside(folder)
+            ).fetchall()
+        return [self._decode_entry(dict(row)) for row in rows]
+
     def get_entry_by_synced_path(self, synced_path, other_than=None):
         """Return the entry of the item that iCloud has at *synced_path*, if it isn't the item *other_than*."""
         with self.lock:
@@ -4029,7 +4037,6 @@ class ICloudSyncEngine:
                 # ~30 days, like deleting on a Mac or iCloud.com) rather than
                 # deleting permanently.
                 self._send_change(node, "delete", node.move_to_trash, is_done=self._answer_says_gone)
-                self._retire_remote_id(entry["remote_drivewsid"])
             except Exception as exc:
                 self._note_api_error(exc, "delete", path)
                 self.logger.error("Failed moving remote path %s to iCloud trash: %s", path, exc)
@@ -4037,13 +4044,28 @@ class ICloudSyncEngine:
                 # isn't. If it did reach iCloud, the restored item has to be
                 # uploaded, or it would soon be removed here as well.
                 if self._delete_undone(entry) and self._failed_delete_worked(entry):
-                    self._retire_remote_id(entry["remote_drivewsid"])
-                    self.state.finish_delete(entry)
+                    self._finish_delete(entry)
                 return
-        kept = self.state.finish_delete(entry)
+        kept = self._finish_delete(entry)
         self._log_sync("delete-complete", path=path)
         if kept:
             self._log_sync("restored-during-delete", path=kept[0], entries=len(kept))
+
+    def _finish_delete(self, entry):
+        """Record that iCloud has deleted *entry*, with what was in it; return the paths of what was restored here."""
+        remote_id = entry["remote_drivewsid"]
+        with self.state.lock:
+            if remote_id:
+                # A check that listed them before may be running. Those restored
+                # meanwhile are in the state, the others in the local trash.
+                current = self.state.get_entry_by_remote_id(remote_id) or entry
+                gone = [current, *self.state.list_synced_in(current["synced_path"] or current["path"])]
+                for trashed in self.state.trashed_entries.values():
+                    if trashed and trashed[0]["remote_drivewsid"] == remote_id:
+                        gone += [item for item in trashed if item["deleted_with_folder"]]
+                for item in gone:
+                    self._retire_remote_id(item["remote_drivewsid"])
+            return self.state.finish_delete(entry)
 
     def _sync_directory(self, entry):
         with self._syncing(entry["path"], entry["remote_drivewsid"]) as sent:

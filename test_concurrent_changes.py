@@ -3,6 +3,7 @@
 import errno
 import os
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -315,6 +316,40 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
         self.assert_everywhere(
             {"/a": b"/a", "/x": None, "/x/made": None, "/x/made/new": b"new too", "/x/new": b"new"}, passes=3
         )
+
+    def test_folder_used_again_while_a_check_from_before_its_delete_is_applied(self):
+        """The check had come to the folder itself when iCloud still had it."""
+        self.have("/x/", "/x/E/", "/x/E/f")
+        started_at = int(time.time())
+        snapshot = self.engine._crawl_remote_snapshot()
+        contents = {remote_id: meta for remote_id, meta in snapshot.items() if meta["path"].startswith("/x/")}
+        trash = self.cloud.move_items_to_trash
+
+        def undone_meanwhile(*args):
+            self.undo("/x")
+            return trash(*args)
+
+        def used_again_after():
+            self.engine.sync_dirty_entries()
+            self.assertEqual(self.fs.mkdir("/x", 0o755), 0)
+
+        for use_again in (used_again_after, self.engine.sync_dirty_entries):
+            with self.subTest(use_again=use_again):
+                self.trash("/x")
+                use_again()
+                self.engine._apply_remote_snapshot(contents, started_at, {"complete": False})
+                self.assertFalse(
+                    [entry for entry in self.state._fetch_subtree("/x")
+                     if entry["path"] != "/x" and entry["remote_drivewsid"]]
+                )
+                self.settle()
+                self.mirror.remove_tree(self.TRASH + "/files/x")
+                self.have("/x/E/", "/x/E/f")
+                contents = {
+                    remote_id: meta for remote_id, meta in self.engine._crawl_remote_snapshot().items()
+                    if meta["path"].startswith("/x/")
+                }
+                self.cloud.move_items_to_trash = undone_meanwhile
 
 
 class NotListedTests(ConcurrencyTestCase):

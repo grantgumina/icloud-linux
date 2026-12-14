@@ -1462,6 +1462,8 @@ class ICloudSyncEngine:
         # {drivewsid: contents version} of files whose complete download is
         # empty, whatever size iCloud reports.
         self.empty_downloads = {}
+        # {drivewsid: (path, etag)} of items that could not be applied here.
+        self.not_applied = {}
         self.retired_lock = threading.Lock()
         # Held while listings are applied, so a crawl and a folder refresh
         # never interleave. Taken before state.lock, and never held during a
@@ -2401,11 +2403,14 @@ class ICloudSyncEngine:
 
         Returns what changed: counts of entries added, changed, removed and
         detached (kept without their remote identity) and conflicts, plus
-        "samples", the names of up to three of them.
+        "samples", the names of up to three of them. "failed" counts the items
+        that could not be applied, which are noted in *crawl* too.
         """
         with self.apply_lock:
             applied = self._apply_listed(snapshot, crawl_started_at)
             self._apply_crawl_deletions(set(snapshot), applied, crawl_started_at, crawl)
+        if crawl is not None and applied["failed"]:
+            crawl["items_failed"] = applied["failed"]
         if crawl_started_at is not None:
             self._forget_old_listings(crawl_started_at)
         return applied
@@ -2418,19 +2423,50 @@ class ICloudSyncEngine:
 
     def _apply_listed(self, snapshot, crawl_started_at):
         """Add and update the entries in *snapshot*. The caller holds apply_lock."""
-        applied = {"added": 0, "changed": 0, "removed": 0, "detached": 0, "conflicts": 0, "samples": []}
+        applied = {
+            "added": 0, "changed": 0, "removed": 0, "detached": 0, "conflicts": 0, "failed": 0, "samples": [],
+        }
 
         skipped_dirs = set()
         for meta in snapshot.values():
-            if self._is_unchanged_file(meta):
-                # Nearly all are, and programs shouldn't have to wait for those.
-                if meta.get("listed_at"):
-                    self._note_listed(meta["remote_drivewsid"], meta["listed_at"])
-                continue
-            # Programs change files between two items, but not during one.
-            with self.state.lock:
-                self._apply_item(meta, snapshot, skipped_dirs, crawl_started_at, applied)
+            try:
+                if self._is_unchanged_file(meta):
+                    # Nearly all are, and programs shouldn't have to wait for those.
+                    if meta.get("listed_at"):
+                        self._note_listed(meta["remote_drivewsid"], meta["listed_at"])
+                    continue
+                # Programs change files between two items, but not during one.
+                with self.state.lock:
+                    self._apply_item(meta, snapshot, skipped_dirs, crawl_started_at, applied)
+            except Exception as exc:
+                if self._affects_every_item(exc):
+                    raise
+                # Such as a name that is too long for the disk here. Being in
+                # the snapshot, it isn't taken for deleted.
+                applied["failed"] += 1
+                if self._is_directory_type(meta["type"]):
+                    skipped_dirs.add(meta["path"])
+                self._note_not_applied(meta, exc)
         return applied
+
+    @staticmethod
+    def _affects_every_item(exc):
+        """Say whether an error from changing one item here would come up for the others too."""
+        if isinstance(exc, OSError):
+            return exc.errno in (errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EIO, errno.EMFILE, errno.ENFILE)
+        return isinstance(exc, sqlite3.Error) and not isinstance(exc, sqlite3.IntegrityError)
+
+    def _note_not_applied(self, meta, exc):
+        """Log that an item can't be brought up to date here, as a warning only once for each version of it."""
+        version = (meta["path"], meta["remote_etag"])
+        known = self.not_applied.get(meta["remote_drivewsid"]) == version
+        self.not_applied[meta["remote_drivewsid"]] = version
+        self.logger.log(
+            logging.DEBUG if known else logging.WARNING,
+            "Could not bring %s up to date with iCloud: %s",
+            meta["path"],
+            short_error(exc),
+        )
 
     def _is_unchanged_file(self, meta):
         entry = self.state.get_entry_by_remote_id(meta["remote_drivewsid"])
@@ -3029,6 +3065,7 @@ class ICloudSyncEngine:
                 reason=reason,
                 complete=crawl.get("complete"),
                 folders_failed=crawl.get("folders_failed"),
+                items_failed=crawl.get("items_failed"),
             )
             self.refresh_interval_factor = 1
             # An incomplete crawl applied what it found but skipped deletions.
@@ -4216,7 +4253,8 @@ class ICloudSyncEngine:
 
     def _conflict_path(self, path):
         dirname = os.path.dirname(path) or "/"
-        basename = os.path.basename(path)
+        # With what is added to it, the name must still fit in 255 bytes.
+        basename = os.fsencode(os.path.basename(path))[:200].decode("utf-8", "ignore")
         stamp = datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S")
         base = path = dirname.rstrip("/") + "/" + f"{basename}.local-conflict-{stamp}"
         number = 1

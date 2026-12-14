@@ -3,6 +3,7 @@ import errno
 import logging
 import os
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -525,6 +526,57 @@ class CrawlSafetyTests(EngineTestCase):
         self.assertEqual(len(executors), 8)  # Two per crawl.
         for executor in executors:
             executor.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+
+
+class FailingItemTests(EngineTestCase):
+    """One item that can't be brought up to date here must not keep the others from it."""
+
+    LONG = "\u3042" * 100  # Fits in a name on a Mac, but is 300 bytes here.
+
+    def test_name_that_is_too_long(self):
+        self.add_local_entry("/Old.txt", "file", "file-old")
+        self.add_local_entry("/Gone.txt", "file", "file-gone")
+        self.set_remote_root(
+            remote_file(self.LONG, "file-long"),
+            remote_folder(self.LONG + "2", "folder-long", [remote_file("a.txt", "file-a")]),
+            remote_file(self.LONG + "3", "file-old"),
+            remote_file("New.txt", "file-new"),
+        )
+        for attempt in range(2):
+            with self.subTest(attempt=attempt), self.assertLogs(self.logger, level="DEBUG") as logs:
+                crawl = self.run_refresh()
+                self.assertEqual((crawl["complete"], crawl["items_failed"]), (True, 3))
+                self.assert_entry_kept("/New.txt", "file-new")
+                # It keeps its old name, and isn't taken for deleted.
+                self.assert_entry_kept("/Old.txt", "file-old")
+                self.assert_entry_removed("/Gone.txt")
+                self.assertEqual(len(self.state.list_entries()), 2)
+                failed = [message for message in self.messages(logs, "WARNING") if "too long" in message]
+                self.assertEqual(len(failed), 3 if attempt == 0 else 0)
+
+    def test_first_run(self):
+        self.engine._start_background_threads = Mock()
+        self.set_remote_root(remote_file(self.LONG, "file-long"), remote_file("New.txt", "file-new"))
+        self.engine.start()
+        self.assert_entry_kept("/New.txt", "file-new")
+
+    def test_trouble_with_the_disk_or_the_database_stops_the_crawl(self):
+        for error in (OSError(errno.EROFS, "read-only"), sqlite3.OperationalError("disk I/O error")):
+            with self.subTest(error=error), self.assertLogs(self.logger, level="DEBUG"):
+                self.add_local_entry("/Gone.txt", "file", "file-gone")
+                self.set_remote_root(remote_file("a.txt", "file-a"))
+                with patch.object(self.engine, "_apply_item", side_effect=error):
+                    self.assertFalse(self.engine._run_remote_refresh("manual"))
+                self.assert_entry_kept("/Gone.txt", "file-gone")
+
+    def test_conflict_copy_of_a_file_with_a_long_name(self):
+        name = "\u3042" * 80
+        self.add_local_entry("/" + name, "file", "file-long", dirty=True, content=b"mine")
+        self.set_remote_root(remote_file(name, "file-long", etag="etag-2"))
+        self.run_refresh()
+        copy = next(path for path in self.mirror.listdir("/") if path != name)
+        self.assertIn(".local-conflict-", copy)
+        self.assertEqual(self.mirror.read("/" + copy, 10, 0), b"mine")
 
 
 class FirstRunTests(EngineTestCase):

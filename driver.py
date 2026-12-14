@@ -4067,7 +4067,8 @@ class ICloudSyncEngine:
 
     @staticmethod
     def _version_of(stats):
-        return stats.st_ino, stats.st_size, stats.st_mtime_ns
+        # Programs can set the mtime back to what it was, but not the ctime.
+        return stats.st_ino, stats.st_size, stats.st_mtime_ns, stats.st_ctime_ns
 
     def _file_version(self, path):
         return self._version_of(self.mirror.stat_local(path))

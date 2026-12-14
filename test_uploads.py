@@ -73,6 +73,17 @@ class ChangedDuringItsUploadTests(UploadTestCase):
         self.assert_everywhere({"/a": b"second"})
         self.assertEqual(self.uploads(), ["/a"])
 
+    def test_edited_file_saved_again_with_its_old_size_and_time(self):
+        def save(body):
+            self.write("/a", body)
+            self.fs.utime("/a", (1000, 1000))
+
+        self.have("/a")
+        save(b"first ")
+        self.during_the_upload(lambda: save(b"second"))
+        self.assertNotEqual(self.state.list_dirty_entries(), [])
+        self.assert_everywhere({"/a": b"second"})
+
     def test_new_file_deleted(self):
         for delete in (self.remove, self.trash):
             with self.subTest(delete=delete.__name__):

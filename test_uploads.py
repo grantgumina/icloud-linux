@@ -250,6 +250,33 @@ class CheckedJustBeforeItIsReplacedTests(UploadTestCase):
                 self.settle()
                 self.assertEqual(self.cloud.tree()[path], b"mine")
 
+    def test_not_asked_again_at_once_after_no_answer(self):
+        """Not even if there was none about a folder either that nobody asks about any more."""
+        self.have("/D/", "/D/E/")
+        self.write("/D/E/new", b"mine")
+        self.engine.unanswered = {"FOLDER::gone": (1, 0)}
+        self.engine.UPLOAD_RETRY_SECONDS = 60
+        details, folder = self.cloud.details, self.cloud.find("/D")
+
+        def answer(ids):
+            if folder in ids:
+                raise ConnectionError("lost")
+            return details(ids)
+
+        def commit(command):
+            self.cloud.details = Mock(side_effect=answer)
+            return type(self.cloud).commit(self.cloud, command)
+
+        with patch.object(self.cloud, "commit", commit):
+            self.engine.sync_dirty_entries()
+        self.assertEqual(self.cloud.tree(), {"/D": None, "/D/E": None, "/D/E/new": b"mine"})
+        self.assertEqual(len(self.engine.sent_unchecked), 1)
+        self.cloud.details.reset_mock()
+        for _ in range(5):
+            self.engine.requests_pause.until = 0
+            self.engine.sync_dirty_entries()
+        self.cloud.details.assert_not_called()
+
     def test_folder_deleted_just_before_the_new_contents_arrive_and_renamed_here(self):
         """The folder itself has something to upload then, too."""
         self.have("/D/", "/D/a")

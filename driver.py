@@ -4219,6 +4219,11 @@ class ICloudSyncEngine:
             ask_again,
             replaced,
         )
+        # Only these say when to ask next: others in unanswered may be gone by now, and would never be asked about.
+        ask_at = min(
+            (self.unanswered[folder["remote_drivewsid"]][1] for folder in unsure if folder["remote_drivewsid"] in self.unanswered),
+            default=time.monotonic() + self.UPLOAD_RETRY_SECONDS,
+        )
         unsure = tuple((folder["synced_path"] or folder["path"]) + "/" for folder in unsure)
         with self.state.lock:
             for folder in deleted:
@@ -4229,11 +4234,10 @@ class ICloudSyncEngine:
                     self.state.clear_remote_identity(entry["path"])
             unchecked = {entry["remote_drivewsid"] for entry in sent if (entry["synced_path"] + "/").startswith(unsure)}
             for remote_id in to_ask:
-                if remote_id in unchecked:
-                    ask_at = min((ask_at for _failures, ask_at in self.unanswered.values()), default=0)
-                    self.sent_unchecked[remote_id]["ask_at"] = ask_at
-                else:
+                if remote_id not in unchecked:
                     del self.sent_unchecked[remote_id]
+                elif ask_again:
+                    self.sent_unchecked[remote_id]["ask_at"] = ask_at
         found = {folder["remote_drivewsid"] for folder in deleted}
         if found - self.folders_found_deleted:
             self.request_remote_refresh()

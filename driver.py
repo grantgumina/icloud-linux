@@ -4322,7 +4322,10 @@ class ICloudSyncEngine:
         synced_path = entry["synced_path"]
         is_folder = self._is_directory_type(entry["type"])
         base, extension = (synced_path, "") if is_folder else os.path.splitext(synced_path)
-        new_path = "%s (replaced %s)%s" % (base, time.strftime("%Y-%m-%d %H.%M.%S"), extension)
+        new_name = "%s (replaced %s)%s" % (
+            self._shortened(os.path.basename(base)), time.strftime("%Y-%m-%d %H.%M.%S"), self._shortened(extension, 20)
+        )
+        new_path = self._beside(synced_path, new_name)
         if not self._path_allowed(new_path):
             raise RuntimeError("%s has to be renamed first, but that name is all that may be synced" % synced_path)
         self._log_sync("rename-aside", path=synced_path, target_path=new_path)
@@ -4472,10 +4475,14 @@ class ICloudSyncEngine:
             )
         )
 
+    @staticmethod
+    def _shortened(name, length=200):
+        """Cut *name* so that it still fits in 255 bytes with what is added to it."""
+        return os.fsencode(name)[:length].decode("utf-8", "ignore")
+
     def _conflict_path(self, path):
         dirname = os.path.dirname(path) or "/"
-        # With what is added to it, the name must still fit in 255 bytes.
-        basename = os.fsencode(os.path.basename(path))[:200].decode("utf-8", "ignore")
+        basename = self._shortened(os.path.basename(path))
         stamp = datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S")
         base = path = dirname.rstrip("/") + "/" + f"{basename}.local-conflict-{stamp}"
         number = 1

@@ -391,6 +391,20 @@ class ReusedNameTests(CloudTestCase):
         self.undo("/A")
         self.assert_everywhere({"/A": None, "/A/old": b"/A/old", "/A/x": b"/A/x", "/f": b"/f"})
 
+    def test_long_name_used_again(self):
+        rename_items = self.cloud.rename_items
+        self.cloud.rename_items = lambda remote_id, etag, name: (
+            rename_items(remote_id, etag, name) if len(name.encode()) < 256 else {"items": [{"status": "UNKNOWN"}]}
+        )
+        name = "/" + "\u3042" * 80
+        self.have(name + "/", name + "/x")
+        self.rename(name + "/x", "/x")
+        self.remove(name)
+        self.fs.mkdir(name, 0o755)
+        self.rename("/x", name + "/x")
+        before = self.local()
+        self.assert_everywhere(before)
+
     def test_undone_after_its_name_was_used_again(self):
         self.trash("/A")
         self.fs.mkdir("/A", 0o755)

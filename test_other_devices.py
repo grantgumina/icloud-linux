@@ -216,6 +216,17 @@ class ChangesInDeletedFolderTests(OtherDeviceTestCase):
         self.delete_on_icloud("/P")
         return type(self.cloud).commit(self.cloud, *args, **kwargs)
 
+    def test_what_is_in_a_moved_folder_is_not_listed(self):
+        """Only the folders above the moved one can be deleted ones."""
+        self.have(*["/Work/%d/" % number for number in range(30)], *["/Work/%d/x" % number for number in range(30)])
+        self.rename("/Work", "/P/sub/W")
+        self.write("/P/sub/W/29/x", b"mine")
+        with patch.object(self.engine, "_request_folders", wraps=self.engine._request_folders) as request:
+            self.engine.sync_dirty_entries()
+        self.assertEqual(self.cloud.tree()["/P/sub/W/29/x"], b"mine")
+        listed = [len(call.args[0]) for call in request.call_args_list]
+        self.assertLess(sum(listed), 12, listed)
+
     def test_sync_now(self):
         self.write("/P/sub/new", b"mine")
         self.delete_on_icloud("/P")

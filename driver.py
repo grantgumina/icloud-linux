@@ -4345,6 +4345,8 @@ class ICloudSyncEngine:
         """
         drive = self.drive
         items = [{key: node.data[key] for key in ("drivewsid", "shareID") if node.data.get(key)} for node in nodes]
+        if not items:
+            return {}
         response = drive.session.post(
             drive.service_root + "/retrieveItemDetails",
             params=drive.params,

@@ -250,6 +250,24 @@ class CheckedJustBeforeItIsReplacedTests(UploadTestCase):
                 self.settle()
                 self.assertEqual(self.cloud.tree()[path], b"mine")
 
+    def test_moved_to_a_folder_without_an_answer(self):
+        """Nothing is asked when only that folder is left to ask about, as it may go on giving none."""
+        self.have("/A/", "/A/x", "/B/")
+        self.write("/A/x", b"mine")
+        folder, details = self.cloud.find("/B"), self.cloud.details
+        self.cloud.change("/A/x", parent=folder)
+        self.engine.unanswered = {folder: (2, float("inf"))}
+
+        def answer(ids):
+            if folder in ids:
+                raise ConnectionError("no answer")
+            return details(ids)
+
+        with patch.object(self.cloud, "details", answer):
+            self.engine.sync_dirty_entries()
+        self.engine.logger.error.assert_not_called()
+        self.assertEqual(self.cloud.tree()["/B/x"], b"mine")
+
     def test_not_asked_again_at_once_after_no_answer(self):
         """Not even if there was none about a folder either that nobody asks about any more."""
         self.have("/D/", "/D/E/")

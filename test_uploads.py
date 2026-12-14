@@ -578,5 +578,89 @@ class RefusedUploadTests(UploadTestCase):
         self.assert_contents(b"new", THEIRS)
 
 
+class RetryTests(UploadTestCase):
+    """Changes that can't be sent don't keep iCloud busy, nor keep others from being sent."""
+
+    def setUp(self):
+        super().setUp()
+        del self.engine.UPLOAD_RETRY_SECONDS
+        self.now = time.monotonic()
+        clock = patch("driver.time.monotonic", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def passes(self, seconds, every=30):
+        """Run upload passes for that long; return how many requests they made."""
+        with patch.object(self.cloud, "post", wraps=self.cloud.post) as post:
+            for _ in range(seconds // every):
+                self.now += every
+                self.engine.sync_dirty_entries()
+            return post.call_count
+
+    def test_refused_by_icloud(self):
+        self.have("/a", "/b", "/c", "/A/", "/A/x")
+        self.write("/new", b"new")
+        self.write("/a", b"changed")
+        self.rename("/b", "/b2")
+        self.remove("/c")
+        self.rename("/A", "/B")
+        self.write("/B/x", b"changed")
+        self.assertEqual(self.fs.mkdir("/New", 0o755), 0)
+        self.write("/New/y", b"y")
+        self.cloud.refuse = {
+            ("upload", "/new"), ("update", "/a"), ("rename", "/b"), ("trash", "/c"), ("rename", "/A"), ("mkdir", "/New"),
+        }
+        self.assertGreater(self.passes(30), 5)
+        self.assertLess(self.passes(6 * 3600) / 6, 25)
+        self.cloud.refuse = set()
+        self.passes(3600)
+        self.assertEqual(self.state.list_dirty_entries(), [])
+        self.assertEqual(self.cloud.tree(), self.local())
+
+    def test_sent_at_once_when_it_is_changed_or_asked_for(self):
+        self.write("/a", b"one")
+        self.write("/b", b"two")
+        self.cloud.refuse = {("upload", "/a"), ("upload", "/b")}
+        self.passes(2 * 3600)
+        self.cloud.refuse = set()
+        self.assertEqual(self.passes(60), 0)
+        self.write("/a", b"three")
+        self.passes(30)
+        self.assertEqual(self.cloud.tree(), {"/a": b"three"})
+        self.engine.run_manual_sync()
+        self.assertEqual(self.cloud.tree(), {"/a": b"three", "/b": b"two"})
+
+    def test_folder_that_cannot_be_created_is_tried_once_per_pass(self):
+        self.assertEqual(self.fs.mkdir("/A", 0o755), 0)
+        for number in range(30):
+            self.write("/A/%d" % number, b"x")
+        self.cloud.create_folders = Mock(return_value={"folders": [{"status": "UNKNOWN"}]})
+        self.passes(30)
+        self.cloud.create_folders.assert_called_once()
+
+    def test_offline(self):
+        for path in ("/a", "/b", "/c"):
+            self.write(path, path.encode())
+        with patch.object(self.cloud, "get_node_data", Mock(side_effect=ConnectionError("offline"))) as asked:
+            self.passes(3600)
+            self.assertLessEqual(asked.call_count, 2 * 3600 // 30)
+        self.passes(60)  # The last one that failed lets the others go first.
+        self.assertEqual(len(self.cloud.tree()), 3)
+
+    def test_file_that_always_takes_too_long(self):
+        upload = self.engine._upload
+
+        def time_out(parent, node, stream):
+            if stream.name == "big":
+                raise ConnectionError("timed out")
+            upload(parent, node, stream)
+
+        for path in ("/big", "/other", "/z"):
+            self.write(path, path.encode())
+        with patch.object(self.engine, "_upload", time_out):
+            self.passes(60)
+        self.assertEqual(self.cloud.tree(), {"/other": b"/other", "/z": b"/z"})
+
+
 if __name__ == "__main__":
     unittest.main()

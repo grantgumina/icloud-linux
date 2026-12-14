@@ -1457,6 +1457,11 @@ class ICloudSyncEngine:
     # An upload whose remote parent folder is missing is skipped on every
     # pass; this is how often that is logged per path.
     UPLOAD_BLOCKED_LOG_SECONDS = 300
+    # A change that iCloud refused is sent again in the next upload pass, then
+    # after this many seconds, and after twice as long each time up to the
+    # limit. It is sent at once when something about it changes.
+    UPLOAD_RETRY_SECONDS = 60
+    UPLOAD_RETRY_LIMIT_SECONDS = 3600
     # iCloud lists several folders per request. The crawl sends this many
     # requests at once, each for this many folders.
     CRAWL_PARALLEL_REQUESTS = 4
@@ -1603,6 +1608,12 @@ class ICloudSyncEngine:
         # Paths being uploaded, created or moved right now: iCloud may already
         # list the result before it is recorded here.
         self.syncing_paths = set()
+        # Changes that could not be sent: {iCloud id or path: {"state": what was
+        # to be sent, "failures": how often, "until": when to try again
+        # (monotonic), "not_in_pass": which pass is too early for that}}.
+        self.failed_uploads = {}
+        self.upload_pass = 0  # Counts them.
+        self.upload_pass_stopped = False
         # {path: when a program last wrote to it (monotonic)}, until it closes the file.
         self.writing = {}
         # Folders to re-list: {path: when last opened}, {path: when last listed}
@@ -3428,6 +3439,7 @@ class ICloudSyncEngine:
         overlapped. Returns the result for the sync_done marker.
         """
         self._log_sync("sync-start")
+        self.failed_uploads.clear()  # The user may have solved what kept them from being sent.
         error = None
         was_expired = self.auth_expired_since is not None
         uploads_remaining = self._manual_upload_pass()
@@ -3807,6 +3819,7 @@ class ICloudSyncEngine:
             entry for entry in self.state.list_dirty_entries()
             if self._entry_allowed_to_sync(entry)
         ]
+        dirty_entries = self._without_failed(dirty_entries)
         if not dirty_entries and self.unchecked_since is None:
             return
 
@@ -3818,8 +3831,7 @@ class ICloudSyncEngine:
 
         dirty_entries = self._without_deleted_folders(dirty_entries)
         self.unchecked_since = int(time.time())
-        self._send_entries(dirty_entries)
-        if self.auth_expired_since is None:
+        if self._send_entries(dirty_entries):
             # One may have been deleted since, and then what was sent went to iCloud's trash too.
             self._without_deleted_folders([])
 
@@ -3924,11 +3936,12 @@ class ICloudSyncEngine:
         regular = self._moves_first(regular)
 
         # Checked again before each entry: once one request finds the session
-        # expired, the rest of the pass would fail the same way.
+        # expired or iCloud out of reach, the rest of the pass would fail the
+        # same way.
+        self.upload_pass_stopped = False
         for entry in tombstones:
-            if self.auth_expired_since is not None:
-                self._log_sync("dirty-scan-paused", level=logging.DEBUG, path=entry["path"])
-                return
+            if self._stop_pass(entry):
+                return False
             if entry["remote_drivewsid"]:
                 # Something sent before it may have moved it, or deleted it too.
                 entry = self.state.get_entry_by_remote_id(entry["remote_drivewsid"])
@@ -3938,9 +3951,8 @@ class ICloudSyncEngine:
                 self._sync_tombstone(entry)
 
         for entry in regular:
-            if self.auth_expired_since is not None:
-                self._log_sync("dirty-scan-paused", level=logging.DEBUG, path=entry["path"])
-                return
+            if self._stop_pass(entry):
+                return False
             fresh = self.state.get_entry(entry["path"])
             if fresh is None or fresh["tombstone"] or not fresh["dirty"]:
                 continue
@@ -3948,6 +3960,79 @@ class ICloudSyncEngine:
                 self._sync_directory(fresh)
             else:
                 self._sync_file(fresh)
+        return not self._stop_pass()
+
+    def _stop_pass(self, entry=None):
+        """Say whether the upload pass has to stop, before *entry* if that is given."""
+        if self.auth_expired_since is None and not self.upload_pass_stopped:
+            return False
+        if entry:
+            self._log_sync("dirty-scan-paused", level=logging.DEBUG, path=entry["path"])
+        return True
+
+    @staticmethod
+    def _upload_key(entry):
+        return entry["remote_drivewsid"] or entry["path"]
+
+    @staticmethod
+    def _upload_state(entry):
+        return tuple(
+            entry[key] for key in (
+                "path", "synced_path", "remote_etag", "size", "mtime", "local_sha256", "tombstone",
+            )
+        )
+
+    def _note_not_sent(self, entry, message, exc, op="upload"):
+        """Log why *entry* could not be sent, and note when to try again."""
+        path = entry["path"]
+        if entry["tombstone"]:
+            path = entry["synced_path"] or path
+        category = self._note_api_error(exc, op, path)
+        self.logger.error(message, path, exc)
+        if category in ("auth", "terms"):
+            return
+        current = self.state.get_entry(entry["path"])
+        if entry["remote_drivewsid"]:
+            current = self.state.get_entry_by_remote_id(entry["remote_drivewsid"])
+        if not current:
+            return
+        key, state = self._upload_key(current), self._upload_state(current)
+        known = self.failed_uploads.get(key)
+        failures = known["failures"] if known and known["state"] == state else 0
+        wait, not_in_pass = 0, self.upload_pass
+        if category == "network":
+            # Not its fault, unless it is so big that it always takes too long,
+            # so let others go first in the next pass.
+            self.upload_pass_stopped = True
+            not_in_pass += 1
+        else:
+            failures += 1
+            if failures > 1:
+                wait = min(self.UPLOAD_RETRY_SECONDS * 2 ** (failures - 2), self.UPLOAD_RETRY_LIMIT_SECONDS)
+        self.failed_uploads[key] = {
+            "state": state, "failures": failures, "until": time.monotonic() + wait, "not_in_pass": not_in_pass,
+        }
+
+    def _is_waiting(self, entry):
+        """Say whether *entry* could not be sent before, and it is too early to try again."""
+        failed = self.failed_uploads.get(self._upload_key(entry))
+        return (
+            failed is not None
+            and failed["state"] == self._upload_state(entry)
+            and (time.monotonic() < failed["until"] or self.upload_pass <= failed["not_in_pass"])
+        )
+
+    def _without_failed(self, entries):
+        """Begin an upload pass; return those of *entries* that are to be sent in it."""
+        self.upload_pass += 1
+        keys = {self._upload_key(entry) for entry in entries}
+        self.failed_uploads = {key: failed for key, failed in self.failed_uploads.items() if key in keys}
+        ready = [entry for entry in entries if not self._is_waiting(entry)]
+        if not ready:  # There are no others to go first.
+            for failed in self.failed_uploads.values():
+                failed["not_in_pass"] = 0
+            ready = [entry for entry in entries if not self._is_waiting(entry)]
+        return ready
 
     def _moves_first(self, entries):
         """Put what was moved before others, each after the one that has its new name on iCloud.
@@ -3986,15 +4071,16 @@ class ICloudSyncEngine:
             try:
                 self._rename_aside(folder)
             except Exception as exc:
-                self._note_api_error(exc, "delete", path)
-                self.logger.error("Failed emptying %s on iCloud to delete it: %s", path, exc)
+                self._note_not_sent(folder, "Failed emptying %s on iCloud to delete it: %s", exc, "delete")
                 return False
         for entry in moved_out:
-            if self.auth_expired_since is not None:
+            if self._stop_pass():
                 return False
             # One sent before it may have been the folder it is in.
             entry = self.state.get_entry_by_remote_id(entry["remote_drivewsid"])
             if not entry or not entry["dirty"] or entry["tombstone"] or not self._entry_allowed_to_sync(entry):
+                continue
+            if self._is_waiting(entry):
                 continue
             if self._is_directory_type(entry["type"]):
                 self._sync_directory(entry)
@@ -4101,8 +4187,7 @@ class ICloudSyncEngine:
                 # deleting permanently.
                 self._send_change(entry, node, "delete", node.move_to_trash, is_done=self._answer_says_gone)
             except Exception as exc:
-                self._note_api_error(exc, "delete", path)
-                self.logger.error("Failed moving remote path %s to iCloud trash: %s", path, exc)
+                self._note_not_sent(entry, "Failed moving remote path %s to iCloud trash: %s", exc, "delete")
                 # A delete is simply tried again, but one undone meanwhile
                 # isn't. If it did reach iCloud, the restored item has to be
                 # uploaded, or it would soon be removed here as well.
@@ -4135,13 +4220,13 @@ class ICloudSyncEngine:
             self._sync_directory_now(entry, sent)
 
     def _sync_directory_now(self, entry, sent):
-        parent_node = self._ensure_remote_parent(entry["path"])
-        if parent_node is None:
-            self._note_upload_blocked(entry["path"])
-            return
-        entry = self._read_again(entry)  # It may have moved on iCloud with its parent.
-
         try:
+            parent_node = self._ensure_remote_parent(entry["path"])
+            if parent_node is None:
+                self._note_upload_blocked(entry["path"])
+                return
+            entry = self._read_again(entry)  # It may have moved on iCloud with its parent.
+
             self._log_sync(
                 "directory-sync-start",
                 path=entry["path"],
@@ -4169,8 +4254,7 @@ class ICloudSyncEngine:
             self.state.mark_synced_subtree(entry["path"], entry["remote_drivewsid"])
             self._log_sync("directory-sync-complete", path=entry["path"])
         except Exception as exc:
-            self._note_api_error(exc, "folder", entry["path"])
-            self.logger.error("Failed syncing directory %s: %s", entry["path"], exc)
+            self._note_not_sent(entry, "Failed syncing directory %s: %s", exc, "folder")
 
     def _read_again(self, entry):
         """Return *entry* with what was recorded for it since it was read."""
@@ -4182,13 +4266,13 @@ class ICloudSyncEngine:
             self._sync_file_now(entry, sent)
 
     def _sync_file_now(self, entry, sent):
-        parent_node = self._ensure_remote_parent(entry["path"])
-        if parent_node is None:
-            self._note_upload_blocked(entry["path"])
-            return
-        entry = self._read_again(entry)  # It may have moved on iCloud with its parent.
-
         try:
+            parent_node = self._ensure_remote_parent(entry["path"])
+            if parent_node is None:
+                self._note_upload_blocked(entry["path"])
+                return
+            entry = self._read_again(entry)  # It may have moved on iCloud with its parent.
+
             self._log_sync(
                 "file-sync-start",
                 path=entry["path"],
@@ -4260,8 +4344,7 @@ class ICloudSyncEngine:
             self._record_sent(entry, sent, place, meta, requested_at, checksum=checksum, version=version)
             self._log_sync("file-sync-complete", path=entry["path"], size=meta.get("size"))
         except Exception as exc:
-            self._note_api_error(exc, "upload", entry["path"])
-            self.logger.error("Failed syncing file %s: %s", entry["path"], exc)
+            self._note_not_sent(entry, "Failed syncing file %s: %s", exc)
 
     def _record_sent(self, entry, sent, place, meta, requested_at, checksum=None, version=None, is_ours=True):
         """Record that iCloud has *entry*, which was sent for the path *place* there, and lists it as *meta*.
@@ -4664,7 +4747,7 @@ class ICloudSyncEngine:
             parent_entry = self.state.get_entry(parent_path) or self.track_untracked(parent_path, with_contents=False)
         if not parent_entry:
             return None
-        if parent_entry["dirty"]:
+        if parent_entry["dirty"] and not self._is_waiting(parent_entry):
             self._sync_directory(parent_entry)
             parent_entry = self.state.get_entry(parent_path)
         if not parent_entry or not parent_entry["remote_drivewsid"]:

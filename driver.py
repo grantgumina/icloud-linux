@@ -1476,6 +1476,14 @@ class ICloudSyncEngine:
     # this many times the configured interval.
     THROTTLED_CRAWL_PAUSE_SECONDS = 60
     THROTTLED_MAX_INTERVAL_FACTOR = 4
+    # Uploads, background downloads and checks of opened files pause this long
+    # after iCloud throttled any request, and twice as long each time that the
+    # first request after a pause is throttled too, up to the limit.
+    THROTTLED_PAUSE_SECONDS = 60
+    THROTTLED_PAUSE_LIMIT_SECONDS = 1800
+    # Opening files that aren't downloaded fails at once for this long after
+    # iCloud throttled such a download or refused the session.
+    DOWNLOAD_REFUSED_SECONDS = 30
     # How long opened folders are not checked after iCloud throttled a check.
     THROTTLED_FOLDER_PAUSE_SECONDS = 300
     # With revalidate_on_open, a folder is re-listed when it is opened, and
@@ -1608,6 +1616,12 @@ class ICloudSyncEngine:
         # Paths being uploaded, created or moved right now: iCloud may already
         # list the result before it is recorded here.
         self.syncing_paths = set()
+        # While iCloud throttles requests (monotonic), and how long the last such pause was.
+        self.throttled_until = 0
+        self.throttled_pause = 0
+        self.no_downloads_until = 0
+        # What was in folders when a download failed: {path: (when (monotonic), when, {name: meta})}.
+        self.folder_lookups = {}
         # Changes that could not be sent: {iCloud id or path: {"state": what was
         # to be sent, "failures": how often, "until": when to try again
         # (monotonic), "not_in_pass": which pass is too early for that}}.
@@ -1966,10 +1980,15 @@ class ICloudSyncEngine:
                     return
                 if not entry["remote_drivewsid"]:
                     raise RuntimeError("neither iCloud nor this computer has its contents")
+                if time.monotonic() < self.no_downloads_until:
+                    raise RuntimeError("iCloud has just refused to send files")
                 try:
                     self._download(entry)
                 except Exception as exc:
-                    if classify_icloud_error(exc) != "other" or not self._find_replacement(entry):
+                    category = classify_icloud_error(exc)
+                    if category in ("auth", "terms", "throttled"):
+                        self.no_downloads_until = time.monotonic() + self.DOWNLOAD_REFUSED_SECONDS
+                    if category != "other" or not self._find_replacement(entry):
                         raise
             if self._needs_download(self.state.get_entry(path)):
                 raise RuntimeError("it keeps changing on iCloud while it is downloaded")
@@ -1983,13 +2002,13 @@ class ICloudSyncEngine:
         path, synced_path = entry["path"], entry["synced_path"]
         if not synced_path or not self.state.is_in_place(path, synced_path):
             return False  # Not sent yet: iCloud may have another file with this name.
-        listed_at = time.time()
         try:
-            meta = self._refresh_child_meta(os.path.dirname(path), os.path.basename(path))
+            listed_at, files = self._look_up_folder(os.path.dirname(path))
         except Exception as exc:
             self.logger.debug("Could not look for a new version of %s: %s", path, exc)
             return False
-        if meta["type"] != "file" or meta["remote_drivewsid"] == entry["remote_drivewsid"]:
+        meta = files.get(os.path.basename(path))
+        if meta is None or meta["type"] != "file" or meta["remote_drivewsid"] == entry["remote_drivewsid"]:
             return False
         with self.state.lock:
             current = self.state.get_entry(path)
@@ -2007,6 +2026,25 @@ class ICloudSyncEngine:
             self._note_listed(meta["remote_drivewsid"], listed_at)
             self._refresh_moved_placeholder(current, {**meta, "path": synced_path})
         return True
+
+    def _look_up_folder(self, path):
+        """Return when the folder at *path* was listed, and what was in it: {name: meta}.
+
+        One listing does for all the files in it that a program opens one after the other.
+        """
+        looked_at, listed_at, found = self.folder_lookups.get(path, (None, None, None))
+        if looked_at is None or time.monotonic() - looked_at >= self.DOWNLOAD_REFUSED_SECONDS:
+            listed_at, found = time.time(), {}
+
+            def note(children):
+                found.update((child.name, self._node_to_meta(child, path.rstrip("/") + "/" + child.name)) for child in children)
+                return next(iter(children), None)
+
+            if len(self.folder_lookups) > 100:
+                self.folder_lookups.clear()
+            self._refresh_child_meta(path, "", find=note)
+            self.folder_lookups[path] = (time.monotonic(), listed_at, found)
+        return listed_at, found
 
     def _download(self, entry):
         """Download the file *entry*, and keep that unless it was deleted, replaced or changed meanwhile."""
@@ -2075,8 +2113,8 @@ class ICloudSyncEngine:
             return False
         if not self._path_allowed(path):
             return False
-        if self.auth_expired_since is not None:
-            # Every request fails the same way until the next sign-in.
+        if self.auth_expired_since is not None or self._is_throttled():
+            # Every request would fail the same way.
             return False
         entry = self.state.get_entry(path)
         if (
@@ -2133,7 +2171,7 @@ class ICloudSyncEngine:
             category = self._note_api_error(exc, "revalidate", path)
             if isinstance(exc, FuturesTimeoutError):
                 future.cancel()
-            if isinstance(exc, FuturesTimeoutError) or category == "network":
+            if isinstance(exc, FuturesTimeoutError) or category in ("network", "server"):
                 self._pause_revalidation()
             self._log_sync(
                 "revalidate-failed",
@@ -3273,6 +3311,23 @@ class ICloudSyncEngine:
                         where,
                         advice,
                     )
+            elif category == "throttled":
+                now = time.monotonic()
+                with self.api_state_lock:
+                    newly_throttled = now >= self.throttled_until
+                    if newly_throttled:
+                        self.throttled_pause = min(
+                            max(self.throttled_pause * 2, self.THROTTLED_PAUSE_SECONDS),
+                            self.THROTTLED_PAUSE_LIMIT_SECONDS,
+                        )
+                        self.throttled_until = now + self.throttled_pause
+                if newly_throttled:
+                    self.logger.warning(
+                        "iCloud asks for fewer requests (%s during %s): downloads and uploads are paused for %s s",
+                        _error_summary(exc),
+                        where,
+                        self.throttled_pause,
+                    )
             elif category == "environment":
                 summary = _error_summary(exc)
                 with self.api_state_lock:
@@ -3300,6 +3355,9 @@ class ICloudSyncEngine:
         """
         with self.api_state_lock:
             self.last_api_ok_at = time.time()
+            self.no_downloads_until = 0
+            if started_mono >= self.throttled_until:
+                self.throttled_pause = 0
             expired_mono = self.auth_expired_since_mono
             if expired_mono is None or started_mono <= expired_mono:
                 return
@@ -3317,6 +3375,24 @@ class ICloudSyncEngine:
                 # Don't turn the request that just succeeded into a failure.
                 self.logger.error("Could not resume background cache warmup: %s", exc)
 
+    def _is_throttled(self):
+        return time.monotonic() < self.throttled_until
+
+    def _download_unless_throttled(self, path):
+        """Call ensure_local_file() when iCloud doesn't throttle requests; return False if the engine stops first."""
+        while True:
+            while self._is_throttled():
+                # The other downloads wait for this worker.
+                if self.stop_event.wait(self.throttled_until - time.monotonic()):
+                    return False
+            try:
+                self.ensure_local_file(path)
+                return True
+            except Exception as exc:
+                if classify_icloud_error(exc) != "throttled":
+                    raise
+                self._note_api_error(exc, "download", path)
+
     def _download_job(self, path):
         retry_delay = None
         paused = False
@@ -3330,7 +3406,8 @@ class ICloudSyncEngine:
                 paused = True
                 self._log_sync("download-paused", level=logging.DEBUG, path=path)
                 return
-            self.ensure_local_file(path)
+            if not self._download_unless_throttled(path):
+                return
             with self.downloads_lock:
                 self.download_retry_attempts.pop(path, None)
             self._log_sync("download-complete", level=logging.INFO, path=path)
@@ -3440,6 +3517,7 @@ class ICloudSyncEngine:
         """
         self._log_sync("sync-start")
         self.failed_uploads.clear()  # The user may have solved what kept them from being sent.
+        self.throttled_until = 0
         error = None
         was_expired = self.auth_expired_since is not None
         uploads_remaining = self._manual_upload_pass()
@@ -3823,7 +3901,7 @@ class ICloudSyncEngine:
         if not dirty_entries and self.unchecked_since is None:
             return
 
-        if self.auth_expired_since is not None:
+        if self.auth_expired_since is not None or self._is_throttled():
             self._log_sync("dirty-scan-paused", level=logging.DEBUG, dirty_count=len(dirty_entries))
             return
 
@@ -3964,7 +4042,7 @@ class ICloudSyncEngine:
 
     def _stop_pass(self, entry=None):
         """Say whether the upload pass has to stop, before *entry* if that is given."""
-        if self.auth_expired_since is None and not self.upload_pass_stopped:
+        if self.auth_expired_since is None and not self._is_throttled() and not self.upload_pass_stopped:
             return False
         if entry:
             self._log_sync("dirty-scan-paused", level=logging.DEBUG, path=entry["path"])
@@ -3989,8 +4067,8 @@ class ICloudSyncEngine:
             path = entry["synced_path"] or path
         category = self._note_api_error(exc, op, path)
         self.logger.error(message, path, exc)
-        if category in ("auth", "terms"):
-            return
+        if category in ("auth", "terms", "throttled"):
+            return  # That stops the pass.
         current = self.state.get_entry(entry["path"])
         if entry["remote_drivewsid"]:
             current = self.state.get_entry_by_remote_id(entry["remote_drivewsid"])

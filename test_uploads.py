@@ -1,6 +1,7 @@
 """What happens to files and folders while they are sent to iCloud, and when its answer gets lost."""
 
 import contextlib
+import errno
 import os
 import sqlite3
 import tempfile
@@ -10,6 +11,7 @@ from unittest.mock import Mock, patch
 
 import test_concurrent_changes
 from driver import TRASH_PARENT_ID, SyncState
+from pyicloud.exceptions import PyiCloudAPIResponseException
 
 THEIRS = b"theirs, and longer"
 
@@ -660,6 +662,114 @@ class RetryTests(UploadTestCase):
         with patch.object(self.engine, "_upload", time_out):
             self.passes(60)
         self.assertEqual(self.cloud.tree(), {"/other": b"/other", "/z": b"/z"})
+
+
+class ThrottledTests(UploadTestCase):
+    """iCloud answers 429 (Too Many Requests) for a while, or refuses the session."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = time.monotonic()
+        clock = patch("driver.time.monotonic", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def refuse(self, code):
+        """Have iCloud refuse every request; return the mock that counts them."""
+        refuse = Mock(side_effect=PyiCloudAPIResponseException("no", code))
+        for name in ("post", "get_node_data", "get_file"):
+            patcher = patch.object(self.cloud, name, refuse)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.engine.THROTTLED_RETRY_SECONDS = 0
+        return refuse
+
+    def let_pass(self):
+        for name in ("post", "get_node_data", "get_file"):
+            setattr(self.cloud, name, getattr(type(self.cloud), name).__get__(self.cloud))
+
+    def test_uploads(self):
+        self.have("/A/", *["/A/%d" % number for number in range(50)])
+        for number in range(50):
+            self.write("/A/%d" % number, b"changed")
+        refused = self.refuse(429)
+        for _ in range(6 * 120):
+            self.now += 30
+            try:
+                self.engine.sync_dirty_entries()
+            except PyiCloudAPIResponseException as exc:
+                self.engine._note_api_error(exc, "upload")  # As _upload_loop() does.
+        self.assertLess(refused.call_count, 40)
+        self.let_pass()
+        self.assertTrue(self.engine.run_manual_sync()["ok"], "Sync Now doesn't wait for the end of the pause")
+        self.assertEqual(self.engine.throttled_pause, 0)
+
+    def test_background_downloads(self):
+        paths = ["/%d" % number for number in range(30)]
+        self.have_placeholders(*paths)
+        refused, waits = self.refuse(429), []
+
+        def wait(seconds):
+            waits.append(seconds)
+            self.now += seconds
+            if len(waits) == 4:
+                self.let_pass()
+            return False
+
+        with patch.object(self.engine.stop_event, "wait", wait):
+            for path in paths:
+                self.engine._download_job(path)
+        self.assertEqual((waits, refused.call_count), ([60, 120, 240, 480], 4))
+        self.assertEqual(self.state.list_unhydrated_paths(), [])
+        self.assertEqual(self.engine.download_retry_attempts, {})
+
+    def test_download_that_waits_ends_with_the_driver(self):
+        self.have_placeholders("/a")
+        self.refuse(429)
+        self.engine.stop_event.set()
+        self.engine._download_job("/a")
+        self.assertFalse(self.is_downloaded("/a"))
+
+    def test_opened_files(self):
+        self.engine.revalidate_on_open = True
+        self.have("/A/", *["/A/%d" % number for number in range(20)])
+        self.have_placeholders("/B/", *["/B/%d" % number for number in range(20)])
+        for code in (429, 421, 500):
+            with self.subTest(code=code):
+                self.now += 3600
+                self.engine.listed_at.clear()
+                self.engine.auth_expired_since = None
+                refused = self.refuse(code)
+                for number in range(20):
+                    self.assertEqual(self.read("/A/%d" % number), b"/A/%d" % number)
+                self.assertLessEqual(refused.call_count, 2)
+                for number in range(20) if code != 500 else ():
+                    self.assertEqual(self.read("/B/%d" % number), -errno.EIO)
+                self.assertLessEqual(refused.call_count, 3)
+                self.let_pass()
+        self.now += 30
+        self.assertEqual(self.read("/B/1"), b"/B/1")
+
+    def test_files_that_cannot_be_downloaded(self):
+        """Their folder is listed once, to see if others have replaced them."""
+        paths = ["/%d" % number for number in range(20)]
+        self.have_placeholders(*paths)
+        for path in paths[:10]:
+            self.delete_on_icloud(path)
+            self.cloud.add(path, THEIRS)
+        get_file = self.cloud.get_file
+        old = {self.state.get_entry(path)["remote_drivewsid"] for path in paths}
+
+        def refuse_old(remote_id, *args, **kwargs):
+            if remote_id in old:
+                raise PyiCloudAPIResponseException("gone", 404)
+            return get_file(remote_id, *args, **kwargs)
+
+        self.cloud.get_file = refuse_old
+        with patch.object(self.cloud, "get_node_data", wraps=self.cloud.get_node_data) as listed:
+            for path in paths:
+                self.assertEqual(self.read(path), THEIRS if path in paths[:10] else -errno.EIO)
+        self.assertLessEqual(listed.call_count, 2)
 
 
 if __name__ == "__main__":

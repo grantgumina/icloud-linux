@@ -156,6 +156,21 @@ class ChangesInDeletedFolderTests(OtherDeviceTestCase):
                 self.remove("/P/sub/new")
                 self.settle()
 
+    def test_item_that_is_not_synced(self):
+        """A crash can leave one behind, or a failed save by an older version."""
+        for name, look in ("one", lambda: self.engine._refresh_folders(["/P/sub"])), ("two", self.crawl):
+            with self.subTest(name=name):
+                self.mirror.write_atomic_bytes("/P/sub/" + name, b"mine")
+                self.mirror.write_atomic_bytes("/P/sub/Folder %s/file" % name, b"mine too")
+                self.delete_on_icloud("/P/sub")
+                look()
+                self.settle()
+                self.assertEqual(
+                    {path: body for path, body in self.cloud.tree().items() if path.startswith("/P/")},
+                    {"/P/sub": None, "/P/sub/" + name: b"mine",
+                     "/P/sub/Folder " + name: None, "/P/sub/Folder %s/file" % name: b"mine too"},
+                )
+
     def delete_then_add(self, *args, **kwargs):
         self.delete_on_icloud("/P")
         type(self.cloud).send_file(self.cloud, *args, **kwargs)

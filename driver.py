@@ -2917,9 +2917,7 @@ class ICloudSyncEngine:
                     self.state.clear_remote_identity(entry["path"])
                     applied["detached"] += 1
                     continue
-                if crawl_started_at is not None:
-                    self.state.send_again(entry["path"], self._oldest_unchecked(crawl_started_at))
-                if self._is_directory_type(entry["type"]) and self.state.has_unsynced_descendants(entry["path"]):
+                if self._is_directory_type(entry["type"]) and self._has_unsent(entry["path"], crawl_started_at):
                     # Removing the folder would delete those changes with it. Keep
                     # it without its remote identity, so the upload pass creates it
                     # again. This loop handles the entries inside it one by one.
@@ -3670,9 +3668,8 @@ class ICloudSyncEngine:
             if entry is None or entry["remote_drivewsid"] != remote_id:
                 return
             inside = path.rstrip("/") + "/"
-            self.state.send_again(path, self._oldest_unchecked(int(listed_at)))
             if (
-                self.state.has_unsynced_descendants(path)
+                self._has_unsent(path, int(listed_at))
                 or any(busy == path or busy.startswith(inside) for busy in self._paths_being_sent())
                 or self._is_since(int(listed_at), entry["last_synced_at"])
             ):
@@ -3772,9 +3769,23 @@ class ICloudSyncEngine:
             # One may have been deleted since, and then what was sent went to iCloud's trash too.
             self._without_deleted_folders([])
 
-    def _oldest_unchecked(self, since):
-        """Return *since*, or when the first of the uploads was sent whose folders weren't checked after it."""
-        return min(when for when in (since, self.unchecked_since) if when is not None)
+    def _has_unsent(self, folder, since):
+        """Say whether *folder*, which was deleted on iCloud, has something in it that only this computer has.
+
+        That includes what was sent *since* then, or is yet to be checked: it
+        may have gone to the deleted folder. The caller holds state.lock.
+        """
+        if since is not None:
+            self.state.send_again(folder, min(since, self.unchecked_since or since))
+        folders = [folder]
+        while folders:
+            current = folders.pop()
+            for name in self.mirror.listdir(current) if self.mirror.is_dir(current) else []:
+                path = current + "/" + name
+                if self.mirror.is_dir(path):
+                    folders.append(path)
+                self.track_untracked(path)
+        return self.state.has_unsynced_descendants(folder)
 
     def _without_deleted_folders(self, entries):
         """Return those of *entries* that aren't in a folder that was deleted on iCloud.

@@ -1891,14 +1891,14 @@ class ICloudSyncEngine:
                 found += [current + "/" + name for name in self.mirror.listdir(current)]
         return self.state.get_entry(path)
 
-    def _track_in_the_way(self, meta):
-        """Track what the mirror has at the path of *meta*, a new item on iCloud, so that it isn't lost."""
+    def _track_in_the_way(self, meta, is_new):
+        """Track what the mirror has at the path that *meta*, an item on iCloud, is to get, so that it isn't lost."""
         path = meta["path"]
         if not self.mirror.exists(path):
             return None
         if meta["type"] == "file" and int(self.mirror.stat_local(path).st_mtime) == meta["mtime"]:
             return None  # That is a placeholder or a download of this very file.
-        if self.mirror.is_dir(path) and self._is_directory_type(meta["type"]):
+        if is_new and self.mirror.is_dir(path) and self._is_directory_type(meta["type"]):
             return None
         return self.track_untracked(path)
 
@@ -2730,6 +2730,12 @@ class ICloudSyncEngine:
             folder = existing["dirty"] and not existing["tombstone"] and self.state.get_entry_by_synced_path(parent)
             return not folder or not folder["tombstone"]
 
+        def is_to_be_sent(entry):
+            """Say whether *entry* or a folder it is in has changes."""
+            while entry and not entry["dirty"]:
+                entry = self.state.get_entry(entry["parent_path"])
+            return entry is not None
+
         if existing is not None:
             if existing["synced_path"] != meta["path"] and in_skipped_dir():
                 # It is known to be elsewhere, and the folder listed here has been moved too.
@@ -2746,6 +2752,7 @@ class ICloudSyncEngine:
                         and os.path.basename(existing["path"]) == os.path.basename(meta["path"])
                     )
                 )
+                and is_to_be_sent(existing)
             ):
                 # It, or a folder it is in, was moved here, and that has yet to
                 # be sent. A file with changes of its own can be a conflict, and
@@ -2914,7 +2921,7 @@ class ICloudSyncEngine:
         if existing is None or existing["path"] != meta["path"]:
             occupant = self.state.get_entry(meta["path"])
             if occupant is None:
-                occupant = self._track_in_the_way(meta)
+                occupant = self._track_in_the_way(meta, is_new=existing is None)
             if occupant and occupant["tombstone"]:
                 self.state.set_aside_deletes(meta["path"])
             elif occupant:

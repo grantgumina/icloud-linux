@@ -488,5 +488,31 @@ class UnknownVersionTests(OlderVersionTestCase):
         })
 
 
+class UnfinishedFolderRenameTests(StartupTestCase):
+    """A rename of a folder that went halfway, here or on iCloud, is finished by the next checks."""
+
+    def test_files_that_stayed_in_the_old_folder(self):
+        # An older version put them back there, and then sent the rename.
+        self.have("/Old/", "/Old/a", "/Old/b")
+        self.rename("/Old", "/New")
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.fs.mkdir("/Old", 0o755), 0)
+        for path in ("/New/a", "/New/b"):
+            self.mirror.rename_path(path, path.replace("New", "Old"))
+            self.state.rename_tree(path, path.replace("New", "Old"), root_dirty=False)
+        self.change_on_icloud("/New/b")
+        self.assert_everywhere({"/New": None, "/New/a": b"/Old/a", "/New/b": b"theirs, and longer", "/Old": None})
+
+    def test_untracked_folder_with_the_new_name(self):
+        self.have("/Old/", "/Old/a")
+        self.mirror.write("/New/a", b"the only copy", 0)
+        self.cloud.items[self.cloud.find("/Old")].update(name="New", structure=2)
+        self.crawl()
+        copy = next(path for path in self.local() if ".local-conflict-" in path)
+        self.assert_everywhere({
+            "/New": None, "/New/a": b"/Old/a", copy: None, copy + "/a": b"the only copy",
+        })
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4755,6 +4755,7 @@ class ICloudSyncEngine:
                 if is_gone:
                     return
                 if not is_folder and not self._same_contents(entry, self._meta_of(entry, node)):
+                    self.request_remote_refresh()
                     break
         raise RuntimeError("iCloud refused to %s it (%s)" % (what, status))
 

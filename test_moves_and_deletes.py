@@ -626,6 +626,13 @@ class ReusedNameTests(CloudTestCase):
         self.assertEqual(self.local(), {"/f": b"theirs"})
         self.assert_everywhere({"/f": b"theirs"})
 
+    def test_deleted_file_changed_elsewhere_comes_back_soon(self):
+        self.remove("/f")
+        self.cloud.change("/f", body=b"theirs")
+        self.assertFalse(self.engine.refresh_now_event.is_set())
+        self.engine.sync_dirty_entries()
+        self.assertTrue(self.engine.refresh_now_event.is_set())
+
 
 class KeptDeletesTests(CloudTestCase):
     """What happens to the folder that a deleted item was in must not bring the item back."""

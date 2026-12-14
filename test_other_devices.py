@@ -1,5 +1,6 @@
 """Changes on other devices that meet changes here which have yet to be sent."""
 
+import os
 import unittest
 
 import test_concurrent_changes
@@ -7,7 +8,14 @@ import test_concurrent_changes
 THEIRS = test_concurrent_changes.THEIRS
 
 
-class RenamedFolderTests(test_concurrent_changes.ConcurrencyTestCase):
+class OtherDeviceTestCase(test_concurrent_changes.ConcurrencyTestCase):
+    def move_on_icloud(self, path, new_path):
+        folder, name = os.path.split(new_path)
+        item = self.cloud.items[self.cloud.find(path)]
+        item.update(parent=self.cloud.find(folder), name=name, structure=item["structure"] + 1)
+
+
+class RenamedFolderTests(OtherDeviceTestCase):
     """A folder in one that was renamed here is checked before that was sent."""
 
     def setUp(self):
@@ -48,6 +56,25 @@ class RenamedFolderTests(test_concurrent_changes.ConcurrencyTestCase):
         self.cloud.add("/C/B/new", THEIRS)
         self.engine._refresh_folders(["/C/B"])
         self.assertTrue(self.mirror.exists("/C/B/new"))
+
+
+class MovedIntoDeletedFolderTests(OtherDeviceTestCase):
+    """Another device moves something into a folder that was deleted here, before that was sent."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/Old/", "/Old/x", "/keep", "/Dir/", "/Dir/y")
+
+    def move_into_it(self):
+        for path in ("/keep", "/Dir"):
+            self.move_on_icloud(path, "/Old" + path)
+
+    def test_goes_with_the_folder(self):
+        self.remove("/Old")
+        self.move_into_it()
+        self.crawl()
+        self.assertEqual(self.local(), {"/Dir": None, "/Dir/y": b"/Dir/y", "/keep": b"/keep"})
+        self.assert_contents()
 
 
 if __name__ == "__main__":

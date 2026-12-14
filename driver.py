@@ -2483,9 +2483,9 @@ class ICloudSyncEngine:
 
         if existing is None or (existing["path"] != meta["path"] and not existing["dirty"]):
             # It is about to be put at that path.
-            parent = os.path.dirname(meta["path"])
-            if parent != "/" and not self.state.get_entry(parent):
-                return "parent-moved"
+            folder = self.state.get_entry(os.path.dirname(meta["path"]))
+            if os.path.dirname(meta["path"]) != "/" and (not folder or folder["tombstone"]):
+                return "parent-moved"  # Or deleted, and then this goes with it.
             if existing and meta["path"].startswith(existing["path"] + "/"):
                 # The folder that it is in now is still inside it here, and has to move out first.
                 return "parent-moved"

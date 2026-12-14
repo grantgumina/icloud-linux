@@ -5146,7 +5146,7 @@ class ICloudFS(Fuse):
                 return -errno.EACCES
         if not self.state.get_entry(path):
             if flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_TRUNC):
-                return self.create(path, 0o644, flags)
+                return self.create(path, flags)
             with self.state.lock:
                 readable = self._is_untracked_file(path) and not self.mirror.has_only_zeros(path)
                 return 0 if readable else -errno.ENOENT
@@ -5187,7 +5187,7 @@ class ICloudFS(Fuse):
                 return -errno.EIO
         return 0
 
-    def create(self, path, mode, flags=None):
+    def create(self, path, flags, mode=0o644):  # fuse-python passes them in this order.
         if is_desktop_trash_path(path):
             return self._local_only_errno("create", path, lambda: self.mirror.create_file(path))
         if not self._is_authenticated():
@@ -5234,7 +5234,7 @@ class ICloudFS(Fuse):
             return -errno.EIO
 
     def _open_instead_of_create(self, path, flags):
-        if flags is None or flags & os.O_EXCL:
+        if flags & os.O_EXCL:
             return -errno.EEXIST
         opened = self.open(path, flags & ~os.O_CREAT)
         return opened or (self.truncate(path, 0) if flags & os.O_TRUNC else 0)
@@ -5584,7 +5584,7 @@ class ICloudFS(Fuse):
     def mknod(self, path, mode, dev):
         if not stat.S_ISREG(mode):
             return -errno.ENOSYS
-        return self.create(path, mode)
+        return self.create(path, os.O_CREAT | os.O_EXCL, mode)
 
     def utime(self, path, times):
         if is_desktop_trash_path(path):

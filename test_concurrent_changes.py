@@ -106,8 +106,8 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
         self.assert_contents(*[b"mine, /a and more", b"mine, /b and more", b"mine, /c and more"] + [THEIRS] * 3)
 
     def test_file_is_left_alone_from_when_it_is_created_until_it_is_closed(self):
-        self.assertEqual(self.fs.create("/new", 0o644), 0)
-        self.assertEqual(self.fs.create("/tmp", 0o644), 0)
+        self.assertEqual(self.fs.create("/new", os.O_CREAT | os.O_WRONLY), 0)
+        self.assertEqual(self.fs.create("/tmp", os.O_CREAT | os.O_WRONLY), 0)
         self.rename("/tmp", "/a")
         self.cloud.add("/new", THEIRS)
         self.change_on_icloud("/a")
@@ -200,21 +200,23 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
         self.have("/A/", "/f")
         self.delete_on_icloud("/A")
         self.check()
-        self.assertEqual(self.fs.create("/A/x", 0o644), -errno.ENOENT)
+        self.assertEqual(self.fs.create("/A/x", os.O_CREAT | os.O_WRONLY), -errno.ENOENT)
         self.assertEqual(self.fs.mkdir("/A/x", 0o755), -errno.ENOENT)
         self.assertEqual(self.fs.write("/A/x", b"x", 0), -errno.ENOENT)
         self.assertEqual(self.fs.rename("/f", "/A/x"), -errno.ENOENT)
         self.assertEqual(sorted(self.local()), ["/a", "/f"])
 
     def test_file_that_a_check_has_just_added_is_opened_instead_of_created(self):
+        # The arguments are those that fuse-python gives.
         self.cloud.add("/b", b"theirs")
         self.cloud.add("/d", None)
         self.check()
-        self.assertEqual(self.fs.create("/b", 0o644, os.O_WRONLY | os.O_CREAT | os.O_EXCL), -errno.EEXIST)
+        self.assertEqual(self.fs.create("/b", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o100664), -errno.EEXIST)
+        self.assertEqual(self.fs.mknod("/b", 0o100664, 0), -errno.EEXIST)
         self.assertEqual(self.fs.mkdir("/d", 0o755), -errno.EEXIST)
-        self.assertEqual(self.fs.create("/b", 0o644, os.O_WRONLY | os.O_CREAT), 0)
+        self.assertEqual(self.fs.create("/b", os.O_WRONLY | os.O_CREAT, 0o100664), 0)
         self.assertEqual(self.fs.read("/b", 100, 0), b"theirs")
-        self.assertEqual(self.fs.create("/b", 0o644, os.O_WRONLY | os.O_CREAT | os.O_TRUNC), 0)
+        self.assertEqual(self.fs.create("/b", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o100664), 0)
         self.assertEqual(self.fs.write("/b", b"mine", 0), 4)
         self.settle()
         self.assertEqual(self.cloud.tree(), {"/a": b"/a", "/b": b"mine", "/d": None})

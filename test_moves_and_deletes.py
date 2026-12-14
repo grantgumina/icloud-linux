@@ -157,7 +157,7 @@ class CloudTestCase(test_driver.DesktopTestCase):
 
     def write(self, path, body):
         if not self.mirror.exists(path):
-            self.assertEqual(self.fs.create(path, 0o644), 0)
+            self.assertEqual(self.fs.create(path, os.O_CREAT | os.O_WRONLY), 0)
         self.assertEqual(self.fs.truncate(path, 0), 0)
         self.assertEqual(self.fs.write(path, body, 0), len(body))
         self.assertEqual(self.fs.release(path, os.O_WRONLY), 0)

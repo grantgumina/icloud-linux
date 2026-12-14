@@ -2583,7 +2583,11 @@ class ICloudSyncEngine:
             parent = os.path.dirname(meta["path"])
             while parent != "/" and parent not in skipped_dirs:
                 parent = os.path.dirname(parent)
-            return parent != "/"
+            if parent == "/":
+                return False
+            # One that is to be deleted doesn't go before what was moved out of it here.
+            folder = existing["dirty"] and not existing["tombstone"] and self.state.get_entry_by_synced_path(parent)
+            return not folder or not folder["tombstone"]
 
         if existing is not None:
             if existing["synced_path"] != meta["path"] and in_skipped_dir():
@@ -4002,14 +4006,15 @@ class ICloudSyncEngine:
             return True
         return self._answer_says_gone(data) or not data.get("drivewsid")
 
-    def _send_change(self, node, what, send, is_done=lambda item: False, insist=True):
+    def _send_change(self, entry, node, what, send, is_done=lambda item: False):
         """Delete, move or rename *node* with *send*; raise if iCloud refuses.
 
         iCloud answers 200 even then, with the reason in the item's status. It
         is ETAG_CONFLICT when the item changed since it was last listed, which
-        for a folder only takes a file being added. Unless *insist* is False,
-        send it again with the current etag then. Leaves the latest etag in
-        *node*, and returns whether iCloud gave one.
+        for a folder only takes a file being added. It is sent again with the
+        current etag then, unless *entry* is a file with other contents by now:
+        that is for the next check to see. Leaves the latest etag in *node*, and
+        returns whether iCloud gave one.
         """
         for attempt in range(3):
             answer = send()
@@ -4020,9 +4025,16 @@ class ICloudSyncEngine:
                 node.data["etag"] = item["etag"]
             if status == "OK" or is_done(item):
                 return bool(item.get("etag"))
-            if not insist or status != "ETAG_CONFLICT" or not item.get("etag"):
+            if status != "ETAG_CONFLICT" or not item.get("etag") or not (
+                self._is_directory_type(entry["type"]) or self._same_contents(entry, item)
+            ):
                 break
         raise RuntimeError("iCloud refused to %s it (%s)" % (what, status))
+
+    @staticmethod
+    def _same_contents(entry, item):
+        """Say whether the file *entry* still has the known contents in iCloud's *item*."""
+        return bool(item.get("etag")) and contents_version(item["etag"]) == contents_version(entry["remote_etag"])
 
     def _sync_tombstone_now(self, entry):
         if self._delete_undone(entry):
@@ -4032,11 +4044,12 @@ class ICloudSyncEngine:
         self._log_sync("delete-start", path=path, remote=bool(entry["remote_drivewsid"]))
         if entry["remote_drivewsid"]:
             try:
+                entry = self._settle_upload(entry)
                 node = self._node_from_entry(entry)
                 # Move to iCloud Drive's "Recently Deleted" (recoverable for
                 # ~30 days, like deleting on a Mac or iCloud.com) rather than
                 # deleting permanently.
-                self._send_change(node, "delete", node.move_to_trash, is_done=self._answer_says_gone)
+                self._send_change(entry, node, "delete", node.move_to_trash, is_done=self._answer_says_gone)
             except Exception as exc:
                 self._note_api_error(exc, "delete", path)
                 self.logger.error("Failed moving remote path %s to iCloud trash: %s", path, exc)
@@ -4424,25 +4437,18 @@ class ICloudSyncEngine:
 
         self._log_sync("move-start", path=synced_path, target_path=entry["path"])
         node = self._node_from_entry(entry)
-        # A moved file is uploaded again next, replacing the one on iCloud. If
-        # that changed, leave it: the next check makes it a conflict and keeps both.
-        insist = self._is_directory_type(entry["type"])
-
-        def same_contents(item):
-            # If it is refused because that was done before, and only the answer got lost.
-            return item.get("etag") and contents_version(item["etag"]) == contents_version(entry["remote_etag"])
-
         if old_parent != new_parent:
             local_parent = os.path.dirname(entry["path"])
             destination = self._remote_node_for_path(local_parent)
             if destination is None:
                 raise RuntimeError(f"Remote parent not available for {local_parent}")
             if self._send_change(
+                entry,
                 node,
                 "move",
                 lambda: self.drive.move_nodes_to_node([node], destination),
-                is_done=lambda item: same_contents(item) and item.get("parentId") == destination.data["drivewsid"],
-                insist=insist,
+                # It may have been done before, and only the answer got lost.
+                is_done=lambda item: item.get("parentId") == destination.data["drivewsid"] and self._same_contents(entry, item),
             ):
                 self._note_new_etag(entry, node.data["etag"])
             else:
@@ -4456,11 +4462,13 @@ class ICloudSyncEngine:
             synced_path = moved_path
         if old_name != new_name:
             if self._send_change(
+                entry,
                 node,
                 "rename",
                 lambda: node.rename(new_name),
-                is_done=lambda item: same_contents(item) and DriveNode(self.drive, item).name == new_name,
-                insist=insist,
+                is_done=lambda item: (
+                    self._same_contents(entry, item) and DriveNode(self.drive, item).name == new_name
+                ),
             ):
                 self._note_new_etag(entry, node.data["etag"])
             self._note_moved(entry["remote_drivewsid"], synced_path, target_path)
@@ -4531,7 +4539,7 @@ class ICloudSyncEngine:
         entry = self._settle_upload(entry)
         node = self._node_from_entry(entry)
         with self._syncing(new_path, entry["remote_drivewsid"]):
-            if self._send_change(node, "rename", lambda: node.rename(os.path.basename(new_path)), insist=is_folder):
+            if self._send_change(entry, node, "rename", lambda: node.rename(os.path.basename(new_path))):
                 self._note_new_etag(entry, node.data["etag"])
             self._note_moved(entry["remote_drivewsid"], synced_path, new_path)
 

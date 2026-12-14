@@ -247,5 +247,84 @@ class LazyWarmupTests(OtherDeviceTestCase):
         self.assertEqual(self.read("/changed"), THEIRS)
 
 
+class DeletedFolderWithChangesTests(OtherDeviceTestCase):
+    """A file is renamed or changed on another device, moved out of its folder here, and the folder is deleted."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/A/", "/A/x", "/A/y")
+
+    def each_case(self):
+        for delete in (self.remove, self.trash):
+            for used_again in (False, True):
+                with self.subTest(delete=delete, used_again=used_again):
+                    self.rename("/A/x", "/x")
+                    delete("/A")
+                    new = [b"new"] if used_again else []
+                    if used_again:
+                        self.assertEqual(self.fs.mkdir("/A", 0o755), 0)
+                        self.write("/A/new", b"new")
+                    yield new
+                    for path in list(self.local()):
+                        if self.mirror.exists(path):
+                            self.remove(path)
+                    self.mirror.remove_tree(self.TRASH + "/files/A")
+                    self.settle()
+                    self.have("/A/", "/A/x", "/A/y")
+
+    def test_renamed(self):
+        for new in self.each_case():
+            self.move_on_icloud("/A/x", "/A/x-final")
+            self.assert_contents(b"/A/x", *new)
+
+    def test_renamed_and_changed(self):
+        for new in self.each_case():
+            self.move_on_icloud("/A/x", "/A/x-final")
+            self.change_on_icloud("/A/x-final")
+            self.assert_contents(b"/A/x", *new)
+
+    def test_renamed_and_changed_here_too(self):
+        for new in self.each_case():
+            self.move_on_icloud("/A/x", "/A/x-final")
+            self.change_on_icloud("/A/x-final")
+            self.write("/x", b"mine")
+            self.assert_contents(b"mine", *new)
+
+
+class DeletedFileTests(OtherDeviceTestCase):
+    """A file is deleted here when iCloud has another version than the one that was here."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/a")
+
+    def test_changed_on_another_device(self):
+        self.change_on_icloud("/a")
+        self.remove("/a")
+        self.assert_contents(THEIRS)
+
+    def test_renamed_on_another_device(self):
+        self.move_on_icloud("/a", "/b")
+        self.remove("/a")
+        self.assert_contents()
+
+    def test_uploaded_before(self):
+        """The upload worked, but the answer got lost."""
+        for theirs in ([], [THEIRS]):
+            with self.subTest(theirs=theirs):
+                self.write("/a", b"mine")
+                with patch.object(self.engine, "_upload_new_version", self.upload_without_answer):
+                    self.engine.sync_dirty_entries()
+                if theirs:
+                    self.change_on_icloud("/a")
+                self.remove("/a")
+                self.assert_contents(*theirs)
+                self.have("/a")
+
+    def upload_without_answer(self, *args):
+        self.cloud.update_file(*args)
+        raise ConnectionError("timed out")
+
+
 if __name__ == "__main__":
     unittest.main()

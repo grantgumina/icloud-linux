@@ -231,7 +231,7 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
             self.check()
 
         self.engine._upload_new_version = save_again
-        self.meanwhile(self.state, "mark_clean", check)
+        self.meanwhile(self.state, "note_sent", check)
         self.engine.sync_dirty_entries()
         self.finish()
         self.engine._upload_new_version = update_file

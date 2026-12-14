@@ -5234,14 +5234,17 @@ class ICloudSyncEngine:
         document = results[0].get("document") if results else None
         # In shared folders, ids are different.
         is_known = remote_id or folder.data["drivewsid"].startswith("FOLDER::")
+        modified = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if is_known and document and document.get("etag") and document.get("name"):
-            modified = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             node.data.update(etag=document["etag"], name=document["name"], size=sent["size"], dateModified=modified)
         else:
             children = folder.get_children(force=True)
             node = next((child for child in children if child.data.get("docwsid") == document_id), None)
             if node is None:
                 raise RuntimeError("iCloud doesn't list it after the upload")
+            if node.data.get("size", sent["size"]) != sent["size"] or parse_remote_time(node.data.get("dateModified")) != now:
+                # Another device has changed it already: the next check has to see that.
+                node.data.update(etag="changed", size=sent["size"], dateModified=modified)
         return self._node_to_meta(node, self._beside(entry["path"], node.name))
 
     def _note_upload_blocked(self, path, reason="parent-missing"):

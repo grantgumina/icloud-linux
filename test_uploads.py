@@ -713,6 +713,19 @@ class SentMoveTests(UploadTestCase):
             self.rename("/g.txt", "/f.txt")
             self.settle()
 
+    def test_new_file_changed_by_another_device_before_iclouds_answer(self):
+        def commit(command):
+            type(self.cloud).commit(self.cloud, command)
+            self.cloud.change("/new.txt", body=THEIRS)
+            raise PyiCloudAPIResponseException("RETRY", 503)
+
+        self.write("/new.txt", b"new")
+        with patch.object(self.cloud, "commit", commit):
+            self.engine.sync_dirty_entries()
+        self.settle()
+        self.assertEqual(self.cloud.tree()["/new.txt"], THEIRS)
+        self.assertEqual(self.read("/new.txt"), THEIRS)
+
     def test_deleted_on_icloud(self):
         self.engine.request_remote_refresh = Mock()
         self.rename("/f.txt", "/g.txt")

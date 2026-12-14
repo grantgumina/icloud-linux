@@ -3496,7 +3496,11 @@ class ICloudSyncEngine:
             return False
 
     def _synced_folder(self, path):
-        """Return the entry of a folder that is in sync, or None."""
+        """Return the entry of a folder that is in sync, or None.
+
+        While a folder above it waits to be renamed or moved on iCloud, a
+        listing of it can't be compared with the entries here.
+        """
         entry = self.state.get_entry(path)
         if (
             not entry
@@ -3504,6 +3508,7 @@ class ICloudSyncEngine:
             or entry["tombstone"]
             or not entry["remote_drivewsid"]
             or not self._is_directory_type(entry["type"])
+            or entry["synced_path"] not in (None, path)
         ):
             return None
         return entry

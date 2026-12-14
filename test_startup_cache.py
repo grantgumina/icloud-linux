@@ -371,5 +371,78 @@ class ImpossibleEntryTests(StartupTestCase):
         self.assertTrue(self.state.get_entry("/A"))
 
 
+class OlderVersionTestCase(StartupTestCase):
+    def upgrade(self, **entries):
+        """Start on what an older version has left, after the given changes to entries."""
+        for path, values in entries.items():
+            self.state.upsert_entry({**self.state.get_entry(path), **values})
+        with self.state.transaction():
+            self.state.conn.execute("PRAGMA user_version = 0")
+        self.restart()
+
+
+class FailedSaveTests(OlderVersionTestCase):
+    """A save by renaming a file over another failed in older versions, after the mirror had the new contents."""
+
+    DELETED = {"tombstone": True, "dirty": True}
+
+    def test_over_a_downloaded_file(self):
+        self.have("/a", "/b")
+        item = self.cloud.find("/a")
+        self.mirror.write("/a", b"the only copy", 0)
+        self.mirror.remove_file("/b")
+        self.upgrade(**{"/a": self.DELETED, "/b": self.DELETED})
+        self.assertEqual(self.read("/a"), b"the only copy")
+        self.assert_everywhere({"/a": b"the only copy"})
+        self.assertEqual(self.cloud.find("/a"), item)
+
+    def test_over_a_file_that_is_not_downloaded(self):
+        self.have_placeholders("/a", "/touched")
+        self.mirror.remove_file("/a")
+        self.mirror.write("/a", b"the only copy", 0)
+        self.upgrade(**{path: {"dirty": True} for path in ("/a", "/touched")})
+        self.assert_everywhere({"/a": b"the only copy", "/touched": b"/touched"})
+
+    def test_over_a_file_that_icloud_does_not_have_any_more(self):
+        self.have_placeholders("/a")
+        del self.cloud.items[self.cloud.find("/a")]
+        self.state.clear_remote_identity("/a")
+        self.mirror.remove_file("/a")
+        self.mirror.write("/a", b"the only copy", 0)
+        self.upgrade()
+        self.assert_everywhere({"/a": b"the only copy"})
+
+    def test_over_a_folder(self):
+        for tombstone in (True, False):
+            with self.subTest(tombstone=tombstone):
+                self.have("/A/")
+                self.mirror.remove_dir("/A")
+                self.mirror.write("/A", b"the only copy", 0)
+                self.upgrade(**{"/A": {"dirty": True, "tombstone": tombstone}})
+                self.assert_everywhere({"/A": b"the only copy"})
+                self.remove("/A")
+                self.assert_everywhere({})
+
+    def test_folder_over_a_deleted_one(self):
+        self.have("/build/", "/build/x", "/new/", "/new/edited")
+        self.mirror.write("/new/edited", b"the only copy", 0)
+        self.mirror.write("/new/added", b"added", 0)
+        self.mirror.remove_tree("/build")
+        self.mirror.rename_path("/new", "/build")
+        self.upgrade(**{path: self.DELETED for path in ("/build", "/build/x")})
+        self.assert_everywhere({
+            "/build": None, "/build/added": b"added", "/build/edited": b"the only copy",
+            "/new": None, "/new/edited": b"/new/edited",
+        })
+
+    def test_is_looked_for_only_once(self):
+        self.have("/a", "/A/")
+        self.upgrade()
+        self.assertFalse(self.state.is_from_older_version())
+        self.state.mark_tombstone("/a")
+        self.restart()
+        self.assertTrue(self.state.get_entry("/a")["tombstone"])
+
+
 if __name__ == "__main__":
     unittest.main()

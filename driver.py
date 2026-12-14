@@ -538,6 +538,16 @@ class SyncState:
                 self.conn.execute("ALTER TABLE entries ADD COLUMN sent_sha256 TEXT")
                 # Older versions also kept the checksum of contents that were changed here.
                 self.conn.execute("UPDATE entries SET local_sha256 = NULL WHERE dirty = 1")
+            if not self.count_entries():
+                self.set_current()
+
+    def is_from_older_version(self):
+        """Say whether this was written by a version that could leave it different from what is in the mirror."""
+        return self.conn.execute("PRAGMA user_version").fetchone()[0] < 1
+
+    def set_current(self):
+        with self.transaction():
+            self.conn.execute("PRAGMA user_version = 1")
 
     @contextmanager
     def transaction(self):
@@ -1894,6 +1904,9 @@ class ICloudSyncEngine:
 
     def _reconcile_persistent_cache(self):
         self._undo_unfinished_renames()
+        if self.state.is_from_older_version():
+            self._for_each_entry(self._recover_from_older_version)
+            self.state.set_current()
         self._forget_desktop_trash_entries()
         made = self._for_each_entry(self._reconcile_entry)
         self.logger.info(
@@ -1921,6 +1934,37 @@ class ICloudSyncEngine:
                     # It is below a file, or has the wrong type. If iCloud has it, the next check adds it again.
                     self.state.remove_entry(path)
         return results
+
+    def _recover_from_older_version(self, entry):
+        """Go by what the mirror has where the entry says something else.
+
+        Older versions could fail in the middle of a save by renaming, or of a
+        rename. The new contents were then in the mirror, but not in the state.
+        """
+        path = entry["path"]
+        if not self.mirror.exists(path):
+            return
+        stats = self.mirror.stat_local(path)
+        found = {"size": stats.st_size, "mtime": int(stats.st_mtime), "hydrated": True, "dirty": True}
+        is_folder, was_folder = self.mirror.is_dir(path), self._is_directory_type(entry["type"])
+        if is_folder and was_folder and not entry["tombstone"]:
+            return
+        if not is_folder and not entry["hydrated"]:
+            if not entry["dirty"] and entry["mtime"] == found["mtime"]:
+                return
+            if not found["size"] or self.mirror.has_only_zeros(path):
+                return
+        if is_folder or was_folder:
+            with self.state.transaction():
+                if entry["dirty"] and all(below["tombstone"] for below in self.state._fetch_subtree(path)[1:]):
+                    # It was deleted here, and this has taken its place.
+                    self.state.mark_tombstone(path)
+                    self.state.set_aside_deletes(path)
+                else:
+                    self.state.remove_entry(path)
+                self.track_untracked(path)
+        elif entry["tombstone"] or (entry["dirty"] and not entry["hydrated"]):
+            self.state.upsert_entry({**entry, **found, "tombstone": False, "local_sha256": None})
 
     def _reconcile_entry(self, entry):
         """Bring the mirror in line with *entry*; return the type of what had to be made for that."""

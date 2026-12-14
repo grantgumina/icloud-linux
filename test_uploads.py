@@ -265,5 +265,91 @@ class CheckedWhileSendingTests(UploadTestCase):
         self.assert_everywhere({"/A": None, "/A/y": b"/A/y", "/B": None, "/B/x": b"/A/x"})
 
 
+class TakenNameTests(UploadTestCase):
+    """Another device has used a name that is sent from here. iCloud gives ours a number."""
+
+    def test_renamed_to_a_name_that_another_device_took(self):
+        self.have("/a", "/D/")
+        for new, numbered in (("/b.txt", "/b 2.txt"), ("/D/a.txt", "/D/a 2.txt")):
+            with self.subTest(new=new):
+                self.rename("/a", new)
+                theirs = self.cloud.add(new, THEIRS)
+                self.engine.sync_dirty_entries()
+                self.assert_one_entry_per_item()
+                self.write(new, b"edited")
+                self.engine.sync_dirty_entries()
+                self.assertEqual(self.cloud.items[theirs]["body"], THEIRS)
+                self.assert_everywhere({"/D": None, new: THEIRS, numbered: b"edited"})
+                self.remove(new)
+                self.rename(numbered, "/a")
+                self.write("/a", b"/a")
+                self.assert_everywhere({"/D": None, "/a": b"/a"})
+
+    def test_edited_again_before_the_next_check(self):
+        self.have("/a")
+        self.rename("/a", "/b")
+        self.cloud.add("/b", THEIRS)
+        self.engine.sync_dirty_entries()
+        self.write("/b", b"edited")
+        self.assert_contents(b"edited", THEIRS)
+
+    def test_opened_before_the_next_check(self):
+        self.have("/a")
+        self.rename("/a", "/b")
+        self.cloud.add("/b", THEIRS)
+        self.engine.sync_dirty_entries()
+        self.engine.revalidate_on_open = True
+        self.assertEqual(self.read("/b"), THEIRS)
+        self.assertEqual(self.state.get_entry("/b")["synced_path"], "/b")
+        self.write("/b", b"edited")
+        self.assert_everywhere({"/b": b"edited", "/b 2": b"/a"})
+        self.assertNotIn(("rename", "/b"), self.cloud.log)
+
+    def test_new_file_whose_name_is_taken_during_the_upload(self):
+        for body in (THEIRS, b"mine, two"):
+            with self.subTest(same_size=len(body) == len(b"mine, two")):
+                self.write("/a.txt", b"mine, one")
+                send_file = self.cloud.send_file
+
+                def take_name(*args, **kwargs):
+                    self.cloud.send_file = send_file
+                    self.cloud.add("/a.txt", body)
+                    return send_file(*args, **kwargs)
+
+                self.cloud.send_file = take_name
+                self.engine.sync_dirty_entries()
+                self.write("/a.txt", b"edited")
+                self.engine.sync_dirty_entries()
+                self.assertEqual(self.cloud.tree(), {"/a 2.txt": b"edited", "/a.txt": body})
+                self.settle()
+                for path in list(self.local()):
+                    self.remove(path)
+                self.assert_everywhere({})
+
+    def test_deleted_during_the_upload_when_another_device_took_its_name(self):
+        self.write("/a.txt", b"mine")
+
+        def take_name_and_delete():
+            ours = self.cloud.items[self.cloud.find("/a.txt")]
+            ours["name"] = "a 2.txt"
+            self.cloud.add("/a.txt", THEIRS)
+            self.remove("/a.txt")
+
+        self.during_the_upload(take_name_and_delete)
+        self.assert_everywhere({"/a.txt": THEIRS})
+
+    def test_renamed_here_and_changed_on_icloud(self):
+        """iCloud may accept a rename although the file has changed there."""
+        self.have("/a")
+        rename_items = self.cloud.rename_items
+        self.cloud.rename_items = lambda remote_id, etag, name: rename_items(
+            remote_id, self.cloud._data(remote_id)["etag"], name
+        )
+        self.write("/a", b"mine")
+        self.rename("/a", "/b")
+        self.change_on_icloud("/a")
+        self.assert_contents(b"mine", THEIRS)
+
+
 if __name__ == "__main__":
     unittest.main()

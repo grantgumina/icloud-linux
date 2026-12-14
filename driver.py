@@ -1897,7 +1897,7 @@ class ICloudSyncEngine:
                     # A crawl already running can't know the new item id, and
                     # must not take that for a remote deletion.
                     "last_synced_at": int(time.time()) if replaced else fresh.get("last_synced_at"),
-                    "synced_path": fresh["synced_path"],
+                    "synced_path": self._beside(fresh["synced_path"] or path, name),
                 }
             )
 
@@ -3897,7 +3897,7 @@ class ICloudSyncEngine:
                 lambda: self.drive.move_nodes_to_node([node], destination),
                 insist=insist,
             ):
-                self.state.set_remote_etag(entry["remote_drivewsid"], node.data["etag"])
+                self._note_new_etag(entry, node.data["etag"])
             else:
                 node = self._refresh_node_by_id(
                     entry["remote_drivewsid"],
@@ -3909,9 +3909,20 @@ class ICloudSyncEngine:
             synced_path = moved_path
         if old_name != new_name:
             if self._send_change(node, "rename", lambda: node.rename(new_name), insist=insist):
-                self.state.set_remote_etag(entry["remote_drivewsid"], node.data["etag"])
+                self._note_new_etag(entry, node.data["etag"])
             self._note_moved(entry["remote_drivewsid"], synced_path, target_path)
         self._log_sync("move-complete", path=entry["synced_path"], target_path=entry["path"])
+
+    def _note_new_etag(self, entry, etag):
+        """Record the *etag* that *entry* got when it was moved or renamed on iCloud.
+
+        For a file, keep the part for the contents that are known: if another
+        device changed them, the upload that follows has to notice that.
+        """
+        known = entry["remote_etag"] or ""
+        if not self._is_directory_type(entry["type"]) and "::" in etag and "::" in known:
+            etag = etag.rpartition("::")[0] + "::" + contents_version(known)
+        self.state.set_remote_etag(entry["remote_drivewsid"], etag)
 
     def _free_name(self, path, remote_drivewsid=None):
         """Make way on iCloud for an item that is about to get the name *path*, or raise.
@@ -3938,7 +3949,7 @@ class ICloudSyncEngine:
         node = self._node_from_entry(entry)
         with self._syncing(new_path, entry["remote_drivewsid"]):
             if self._send_change(node, "rename", lambda: node.rename(os.path.basename(new_path)), insist=is_folder):
-                self.state.set_remote_etag(entry["remote_drivewsid"], node.data["etag"])
+                self._note_new_etag(entry, node.data["etag"])
             self._note_moved(entry["remote_drivewsid"], synced_path, new_path)
 
     def _note_moved(self, remote_drivewsid, old, new):

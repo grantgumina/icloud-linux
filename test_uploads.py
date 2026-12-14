@@ -268,6 +268,35 @@ class RequestsTests(UploadTestCase):
         self.assert_everywhere({"/a": b"new", "/b": b"b"})
 
 
+class NotedAnswerTests(UploadTestCase):
+    """What an answer to a change says about the session, and what is logged."""
+
+    def test_each_change_shows_that_the_session_is_valid(self):
+        for prepare, change in (
+            (["/a"], lambda: self.remove("/a")), (["/b"], lambda: self.rename("/b", "/c")),
+            (["/d", "/D/"], lambda: self.rename("/d", "/D/d")), ([], lambda: self.fs.mkdir("/New", 0o755)),
+        ):
+            with self.subTest(prepare=prepare):
+                self.have(*prepare)
+                change()
+                self.engine.last_api_ok_at = None
+                with patch.object(self.engine, "_send_contents", Mock(side_effect=RuntimeError("500"))):
+                    self.engine.sync_dirty_entries()
+                self.assertIsNotNone(self.engine.last_api_ok_at)
+
+    def test_delete_in_a_deleted_folder_is_no_blocked_upload(self):
+        self.have("/A/", "/A/a", "/A/b")
+        self.remove("/A/a")
+        self.assertEqual(self.fs.mkdir("/A/a", 0o755), 0)  # The delete makes way for it.
+        self.write("/A/b", b"mine")
+        self.delete_on_icloud("/A")
+        self.engine.logger.log.reset_mock()
+        self.engine.sync_dirty_entries()
+        blocked = [str(call) for call in self.engine.logger.log.call_args_list if "upload-blocked" in str(call)]
+        self.assertEqual(len(blocked), 2, blocked)
+        self.assertNotIn(self.state.ASIDE_PREFIX, str(blocked))
+
+
 class SentMoveTests(UploadTestCase):
     """Moves and renames made here, and what iCloud answers."""
 

@@ -4193,7 +4193,8 @@ class ICloudSyncEngine:
         left = []
         for entry in entries:
             if entry["path"].startswith(here) or (entry["synced_path"] or "").startswith(there):
-                self._note_upload_blocked(entry["path"], "folder-deleted")
+                if not entry["tombstone"]:  # Then it is deleted already.
+                    self._note_upload_blocked(entry["path"], "folder-deleted")
             else:
                 left.append(entry)
         return left
@@ -4706,7 +4707,9 @@ class ICloudSyncEngine:
                 place = self.state.remote_path(entry["path"])
                 self._free_name(place)
                 parent_path, name = os.path.split(entry["path"])
+                started = time.monotonic()
                 answer = parent_node.mkdir(name)
+                self._note_api_ok(started)
                 folders = answer.get("folders") if isinstance(answer, dict) else None
                 created = bool(folders) and folders[0].get("status") == "OK"
                 requested_at = time.time()

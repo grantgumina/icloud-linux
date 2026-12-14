@@ -143,6 +143,25 @@ class ChangesInDeletedFolderTests(OtherDeviceTestCase):
             with patch.object(self.engine, "_send_entries", delete_first):
                 self.engine.sync_dirty_entries()
 
+    def test_file_moved_there_but_not_yet_on_icloud(self):
+        self.write("/f", b"sent before")
+        send = self.engine._send_entries
+
+        def send_then_move(entries):
+            send(entries)
+            self.rename("/f", "/P/sub/f")
+            self.write("/P/sub/f", b"changed again")
+            self.delete_on_icloud("/P")
+            return True
+
+        with patch.object(self.engine, "_send_entries", send_then_move):
+            self.engine.sync_dirty_entries()
+        self.settle()
+        self.assertEqual(self.local(), {
+            "/P": None, "/P/sub": None, "/P/sub/f": b"changed again",
+            "/Work": None, "/Work/a": b"/Work/a", "/Work/d": None, "/Work/d/e": b"/Work/d/e",
+        })
+
     def test_found_by_another_check(self):
         for look in (lambda: self.engine._refresh_folders(["/P"]), self.engine.initial_scan):
             with self.subTest(look=look):

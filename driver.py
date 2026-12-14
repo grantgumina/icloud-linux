@@ -734,15 +734,19 @@ class SyncState:
         """Make what is in *folder*, which was deleted on iCloud, new if it was sent *since* then or later.
 
         iCloud accepts changes in a deleted folder, but nobody sees them there.
+        What was moved into or out of it here, and not yet there, goes by where
+        iCloud has it.
         """
         with self.transaction():
+            entry = self.get_entry(folder)
+            synced_path = entry and entry["synced_path"] or folder
             for row in self.conn.execute(
                 """
                 SELECT path FROM entries
-                WHERE path >= ? AND path < ? AND remote_drivewsid IS NOT NULL AND +tombstone = 0
+                WHERE synced_path >= ? AND synced_path < ? AND remote_drivewsid IS NOT NULL AND +tombstone = 0
                     AND (type != 'file' OR hydrated = 1) AND last_synced_at BETWEEN ? AND ?
                 """,
-                (*self._inside(folder), since, int(time.time())),
+                (*self._inside(synced_path), since, int(time.time())),
             ).fetchall():
                 self.clear_remote_identity(row["path"])
 

@@ -218,6 +218,9 @@ class ICloudAdapter(HTTPAdapter):
     # After failing to connect in time, how long further requests to that
     # server fail at once, so that they don't each wait in turn.
     UNREACHABLE_SECONDS = 10
+    # How often a request is sent again if iCloud asks for that, and the longest wait before it.
+    RETRIES = 2
+    RETRY_SECONDS = 5
 
     def __init__(self):
         super().__init__()
@@ -229,20 +232,42 @@ class ICloudAdapter(HTTPAdapter):
         if failed_at is not None and time.monotonic() - failed_at < self.UNREACHABLE_SECONDS:
             raise ConnectTimeout(f"Could not connect to {server} a moment ago", request=request)
         is_upload = request.headers.get("Content-Type", "").startswith("multipart/form-data")
-        if is_upload and isinstance(request.body, bytes):
-            # Bytes are sent in one piece, so a large file would have to be
-            # sent within the timeout. A file object is sent in small ones.
-            # In a copy, as the request may be sent again after a redirect.
-            request = request.copy()
-            request.body = io.BytesIO(request.body)
         timeout = timeout or (self.UPLOAD_TIMEOUT if is_upload else self.TIMEOUT)
+        for retries_left in reversed(range(self.RETRIES + 1)):
+            sent = request
+            if is_upload and isinstance(request.body, bytes):
+                # Bytes are sent in one piece, so a large file would have to be
+                # sent within the timeout. A file object is sent in small ones.
+                # In a copy, as the request may be sent again, also after a redirect.
+                sent = request.copy()
+                sent.body = io.BytesIO(request.body)
+            try:
+                response = super().send(sent, stream=stream, timeout=timeout, **kwargs)
+            except ConnectTimeout:
+                self.unreachable[server] = time.monotonic()
+                raise
+            self.unreachable.pop(server, None)
+            wait = self._retry_after(response) if retries_left else None
+            if wait is None:
+                return response
+            response.close()
+            time.sleep(wait)
+
+    def _retry_after(self, response):
+        """Return how long to wait if iCloud only stumbled over this one request, or None.
+
+        Like throttling, that is a 503, but there is no need to pause anything.
+        """
+        if response.status_code != 503:
+            return None
         try:
-            response = super().send(request, stream=stream, timeout=timeout, **kwargs)
-        except ConnectTimeout:
-            self.unreachable[server] = time.monotonic()
-            raise
-        self.unreachable.pop(server, None)
-        return response
+            answer = response.json()
+            if answer["errorReason"] != "RETRY":
+                return None
+            seconds = max([1, *(error["retryAfterSeconds"] for error in answer["errors"])])
+        except (ValueError, TypeError, KeyError):
+            return None
+        return seconds if seconds <= self.RETRY_SECONDS else None
 
 
 class ReauthRequired(RuntimeError):

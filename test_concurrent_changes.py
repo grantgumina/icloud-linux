@@ -234,7 +234,7 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
 
     def test_saved_here_and_changed_and_renamed_on_icloud_during_an_upload(self):
         self.write("/a", b"first")
-        upload = self.engine._upload_new_version
+        upload = self.engine._upload
 
         def save_again(*args):
             upload(*args)
@@ -244,24 +244,24 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
             self.change_on_icloud("/a", name="c")
             self.check()
 
-        self.engine._upload_new_version = save_again
+        self.engine._upload = save_again
         self.meanwhile(self.state, "note_sent", check)
         self.engine.sync_dirty_entries()
         self.finish()
-        self.engine._upload_new_version = upload
+        self.engine._upload = upload
         self.assert_contents(b"second", THEIRS)
 
     def test_renamed_and_created_again_during_an_upload(self):
         self.write("/a", b"first")
-        upload = self.engine._upload_new_version
+        upload = self.engine._upload
 
         def replace(*args):
-            self.engine._upload_new_version = upload
+            self.engine._upload = upload
             upload(*args)
             self.rename("/a", "/a~")
             self.write("/a", b"second")
 
-        self.engine._upload_new_version = replace
+        self.engine._upload = replace
         self.engine.sync_dirty_entries()
         ids = [entry["remote_drivewsid"] for entry in self.state.list_entries() if entry["remote_drivewsid"]]
         self.assertEqual(ids, sorted(set(ids)), "two entries for one iCloud file")

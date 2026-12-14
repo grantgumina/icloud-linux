@@ -149,7 +149,7 @@ class ChangesInDeletedFolderTests(OtherDeviceTestCase):
                 self.write("/P/sub/new", b"mine")
                 send = self.engine._send_entries
                 with patch.object(self.engine, "_send_entries", lambda entries: (send(entries), look())):
-                    with patch.object(self.cloud, "send_file", self.delete_then_add):
+                    with patch.object(self.cloud, "commit", self.delete_then_add):
                         self.engine.sync_dirty_entries()
                 self.settle()
                 self.assertEqual(self.cloud.tree()["/P/sub/new"], b"mine")
@@ -173,7 +173,7 @@ class ChangesInDeletedFolderTests(OtherDeviceTestCase):
 
     def delete_then_add(self, *args, **kwargs):
         self.delete_on_icloud("/P")
-        type(self.cloud).send_file(self.cloud, *args, **kwargs)
+        return type(self.cloud).commit(self.cloud, *args, **kwargs)
 
     def test_sync_now(self):
         self.write("/P/sub/new", b"mine")

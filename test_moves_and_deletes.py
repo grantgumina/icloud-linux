@@ -99,11 +99,20 @@ class FakeICloud:
         return Mock(json=Mock(return_value=answer))
 
     def commit(self, command):
-        """Give a file the contents that were sent before."""
-        remote_id = command["document_id"]
-        item = self.items[remote_id]
-        item.update(body=command["data"]["signature"], content=item["content"] + 1)
-        self.log.append(("update", self.path(remote_id)))
+        """Give the contents that were sent before to a file, or add one with them."""
+        body = command["data"]["signature"]
+        remote_id, folder = command["document_id"], command["path"]["starting_document_id"]
+        is_new = command["command"] == "add_file"
+        path = self.path(folder).rstrip("/") + "/" + command["path"]["path"] if is_new else self.path(remote_id)
+        if ("upload" if is_new else "update", path) in self.refuse:
+            return {"status": {"status_code": 0}, "results": [{"status": {"status_code": 5, "error_message": "full"}}]}
+        if is_new:
+            remote_id = self._new(folder, command["path"]["path"], body)
+            self.log.append(("upload", self.path(remote_id)))
+        else:
+            item = self.items[remote_id]
+            item.update(body=body, content=item["content"] + 1)
+            self.log.append(("update", self.path(remote_id)))
         return {"status": {"status_code": 0}, "results": [{"status": {"status_code": 0}}]}
 
     def _get_token_from_cookie(self):
@@ -143,9 +152,6 @@ class FakeICloud:
             return {"folders": [{"status": "UNKNOWN"}]}
         self.log.append(("mkdir", self.path(self._new(parent, name, None))))
         return {"folders": [{"status": "OK"}]}
-
-    def send_file(self, parent, stream, zone=None):
-        self.log.append(("upload", self.path(self._new(parent, stream.name, stream.read()))))
 
     def get_file(self, remote_id, zone=None, **kwargs):
         return Mock(iter_content=lambda size: iter([self.items[remote_id]["body"]]))
@@ -648,7 +654,7 @@ class MovedFolderTests(CloudTestCase):
 
     def test_move_whose_upload_fails_is_not_sent_again(self):
         self.rename("/A/x", "/P/x2")
-        with patch.object(self.engine, "_upload_new_version", Mock(side_effect=RuntimeError("500"))):
+        with patch.object(self.engine, "_upload", Mock(side_effect=RuntimeError("500"))):
             self.engine.sync_dirty_entries()
         self.assertEqual(self.crawl()["conflicts"], 0)
         self.assert_everywhere({

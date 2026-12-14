@@ -4239,10 +4239,7 @@ class ICloudSyncEngine:
                     self.state.set_sent_checksum(sent["path"], checksum)
                 upload_started = time.monotonic()
                 stream = NamedFileStream(handle, name)
-                if current is None:
-                    parent_node.upload(stream)
-                else:
-                    self._upload_new_version(moved_to or parent_node, current, stream)
+                size = self._upload(moved_to or parent_node, current, stream)
             self._note_api_ok(upload_started)
             if current is None and entry["remote_drivewsid"]:
                 self._retire_remote_id(entry["remote_drivewsid"])
@@ -4250,7 +4247,7 @@ class ICloudSyncEngine:
             def find_uploaded(listed):
                 if current is None:
                     before = {child.data["drivewsid"] for child in children}
-                    return self._find_added(listed, before, name, version[1], checksum)
+                    return self._find_added(listed, before, name, size, checksum)
                 return next((child for child in listed if child.data["drivewsid"] == current.data["drivewsid"]), None)
 
             requested_at = time.time()
@@ -4332,14 +4329,14 @@ class ICloudSyncEngine:
         added = [
             child
             for child in listed
-            if child.data["drivewsid"] not in before and not self._is_directory_type(child.data.get("type"))
+            if child.data["drivewsid"] not in before
+            and not self._is_directory_type(child.data.get("type"))
+            and int(child.data.get("size") or 0) == size
         ]
-        same_size = [child for child in added if int(child.data.get("size") or 0) == size]
-        for candidates in (added, same_size):
-            if len(candidates) == 1 and candidates[0].name == name:
-                return candidates[0]
-        same_size.sort(key=lambda child: child.name != name)
-        return next((child for child in same_size if self._remote_checksum(child) == checksum), None)
+        if len(added) == 1 and added[0].name == name:
+            return added[0]
+        added.sort(key=lambda child: child.name != name)
+        return next((child for child in added if self._remote_checksum(child) == checksum), None)
 
     @staticmethod
     def _version_of(stats):
@@ -4428,16 +4425,21 @@ class ICloudSyncEngine:
         with closing(node.open(stream=True)) as response:
             return sha256_chunks(response.iter_content(IO_CHUNK_SIZE))
 
-    def _upload_new_version(self, parent_node, node, stream):
-        """Upload *stream* as the new contents of the existing file *node*.
+    def _upload(self, parent_node, node, stream):
+        """Send *stream* as the new contents of the file *node*, or as a new file if that is None.
 
-        pyicloud can only add files. This is its send_file() with the command
-        that updates one, so iCloud has the old version until it has the new.
+        Returns the size of what was sent, as a program may be adding to the
+        file. Raises if iCloud refuses it.
+
+        pyicloud can only add files, and doesn't look at whether iCloud did
+        that: this is its send_file() with that check and the command that
+        updates a file, so iCloud has the old version until it has the new.
         """
-        drive, zone = self.drive, node.data["zone"]
+        drive = self.drive
+        zone = (node or parent_node).data["zone"]
         params = dict(drive.params)
         params.update(drive._get_token_from_cookie())
-        _, url = drive._get_upload_contentws_url(stream, zone, params)
+        document_id, url = drive._get_upload_contentws_url(stream, zone, params)
         response = drive.session.post(url, files={stream.name: stream})
         drive._raise_if_error(response)
         sent = response.json()["singleFile"]
@@ -4449,20 +4451,21 @@ class ICloudSyncEngine:
         }
         if sent.get("receipt"):  # absent for empty files
             data["receipt"] = sent["receipt"]
-        # That can take minutes, and iCloud would replace whatever it has by now.
-        latest = drive.get_node_data(node.data["drivewsid"], node.data.get("shareID"))
-        if self._answer_says_gone(latest) or (
-            latest.get("etag") and contents_version(latest["etag"]) != contents_version(node.data.get("etag"))
-        ):
-            raise RuntimeError("it was changed on iCloud during the upload")
+        if node is not None:
+            # That can take minutes, and iCloud would replace whatever it has by now.
+            latest = drive.get_node_data(node.data["drivewsid"], node.data.get("shareID"))
+            if self._answer_says_gone(latest) or (
+                latest.get("etag") and contents_version(latest["etag"]) != contents_version(node.data.get("etag"))
+            ):
+                raise RuntimeError("it was changed on iCloud during the upload")
         now = int(time.time() * 1000)
         response = drive.session.post(
             drive._document_root + f"/ws/{zone}/update/documents",
             params=params,
             headers={"Content-Type": "text/plain"},
             json={
-                "command": "modify_file",
-                "document_id": node.data["docwsid"],
+                "command": "add_file" if node is None else "modify_file",
+                "document_id": document_id if node is None else node.data["docwsid"],
                 "data": data,
                 "path": {"starting_document_id": parent_node.data["docwsid"], "path": stream.name},
                 "allow_conflict": True,
@@ -4477,7 +4480,8 @@ class ICloudSyncEngine:
         for part in [answer, *(answer.get("results") or [])]:
             status = part.get("status") or {}
             if status.get("status_code"):
-                raise RuntimeError("iCloud refused the new version (%s)" % (status.get("error_message") or status))
+                raise RuntimeError("iCloud refused its contents (%s)" % (status.get("error_message") or status))
+        return sent["size"]
 
     def _note_upload_blocked(self, path, reason="parent-missing"):
         """Log, at most every UPLOAD_BLOCKED_LOG_SECONDS per path, an upload skipped for a missing parent."""

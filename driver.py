@@ -4552,6 +4552,15 @@ class ICloudFS(Fuse):
             self.logger.error("Error in local-only %s for %s: %s", operation, path, exc)
             return -errno.EIO
 
+    def _cannot_replace(self, oldpath, newpath):
+        """Return the error for renaming *oldpath* over what is at *newpath*, or 0. Programs such as mv rely on it."""
+        is_folder = self.mirror.is_dir(oldpath)
+        if not self.mirror.is_dir(newpath):
+            return errno.ENOTDIR if is_folder and self.mirror.exists(newpath) else 0
+        if not is_folder:
+            return errno.EISDIR
+        return errno.ENOTEMPTY if self.mirror.listdir(newpath) else 0
+
     def _move_into_local_trash(self, oldpath, newpath):
         if not self._is_authenticated():
             return -errno.EACCES
@@ -4586,8 +4595,10 @@ class ICloudFS(Fuse):
                 subtree = self.state._fetch_subtree(normalize_icloud_path(oldpath))
                 if any(is_placeholder(item) for item in subtree):
                     raise RuntimeError("iCloud has new contents for it that are not downloaded yet")
-                if self.mirror.exists(newpath):
-                    self.mirror.remove_tree(newpath)
+                in_the_way = self._cannot_replace(oldpath, newpath)
+                if in_the_way:
+                    return -in_the_way
+                self.mirror.remove_tree(newpath)
                 self.mirror.rename_path(oldpath, newpath)
                 tombstones = []
                 deleted_too = self.state.deleted_with(entry)
@@ -4654,6 +4665,9 @@ class ICloudFS(Fuse):
             with self.state.lock:
                 if not self.mirror.is_dir(os.path.dirname(newpath)):
                     return -errno.ENOENT
+                in_the_way = self._cannot_replace(oldpath, newpath)
+                if in_the_way:
+                    return -in_the_way
                 trashed = self.state.trashed_entries.get(oldpath, [])
                 if self.mirror.exists(newpath):
                     self.mirror.remove_tree(newpath)
@@ -5447,8 +5461,10 @@ class ICloudFS(Fuse):
         old_local, new_local = is_desktop_trash_path(oldpath), is_desktop_trash_path(newpath)
         if old_local and new_local:
             def move():
-                if self.mirror.exists(newpath):
-                    self.mirror.remove_tree(newpath)
+                in_the_way = self._cannot_replace(oldpath, newpath)
+                if in_the_way:
+                    return -in_the_way
+                self.mirror.remove_tree(newpath)
                 self.mirror.rename_path(oldpath, newpath)
             return self._local_only_errno("rename", oldpath, move)
         if new_local:
@@ -5475,15 +5491,11 @@ class ICloudFS(Fuse):
                     return -errno.ENOENT
                 is_directory = sync_engine._is_directory_type(entry["type"])
                 replaced = state.get_entry(newpath)
-                if self.mirror.is_dir(newpath):
-                    if not is_directory:
-                        return -errno.EISDIR
-                    # An empty folder may be replaced, but not one that iCloud has too:
-                    # there it may have got files since.
-                    if self.mirror.listdir(newpath) or (replaced and replaced["remote_drivewsid"]):
-                        return -errno.ENOTEMPTY
-                elif is_directory and self.mirror.exists(newpath):
-                    return -errno.ENOTDIR
+                in_the_way = self._cannot_replace(oldpath, newpath)
+                if in_the_way:
+                    return -in_the_way
+                if self.mirror.is_dir(newpath) and replaced and replaced["remote_drivewsid"]:
+                    return -errno.ENOTEMPTY  # On iCloud, it may have got files since.
 
                 over_file = not is_directory and replaced and replaced["type"] == "file"
                 if not over_file:

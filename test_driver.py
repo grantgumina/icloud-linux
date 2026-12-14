@@ -2006,6 +2006,8 @@ class SavingFilesTests(DesktopTestCase):
         drive.params, drive._document_root = {"p": 1}, "https://docs"
         drive._get_token_from_cookie.return_value = {"token": "t"}
         drive._get_upload_contentws_url.return_value = ("unused", "https://content")
+        node = self.cloud.get_children()[0]
+        drive.get_node_data.return_value = node.data
         sent = {"fileChecksum": "c", "wrappingKey": "w", "referenceChecksum": "r", "size": 3, "receipt": "rc"}
         answer = {"status": {"status_code": 0}, "results": [{"status": {"status_code": 0}}]}
         for code in (0, 5):
@@ -2013,7 +2015,7 @@ class SavingFilesTests(DesktopTestCase):
             drive.session.post.side_effect = [
                 Mock(json=Mock(return_value={"singleFile": sent})), Mock(json=Mock(return_value=answer)),
             ]
-            args = (self.cloud, self.cloud.get_children()[0], Mock())
+            args = (self.cloud, node, Mock())
             if code:
                 self.assertRaises(RuntimeError, self.engine._upload_new_version, *args)
             else:

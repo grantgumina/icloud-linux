@@ -2,7 +2,7 @@ import errno
 import os
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import test_driver
 from driver import ROOT_DRIVEWSID, TRASH_PARENT_ID, is_desktop_trash_path
@@ -17,7 +17,7 @@ class FakeICloud:
     something is added to it, and refusals come as a status.
     """
 
-    service_root, params = "https://drive", {}
+    service_root, _document_root, params = "https://drive", "https://docs", {}
 
     def __init__(self):
         self.items = {ROOT_DRIVEWSID: {"type": "FOLDER", "name": "root", "parent": None, "structure": 1}}
@@ -86,8 +86,31 @@ class FakeICloud:
     def root(self):
         return DriveNode(self, self.get_node_data(ROOT_DRIVEWSID))
 
-    def post(self, url, json, **kwargs):  # Lists several folders.
-        return Mock(json=Mock(return_value=[self.get_node_data(item["drivewsid"]) for item in json]))
+    def post(self, url, json=None, files=None, **kwargs):
+        if files:  # The contents of a file, which change nothing yet. Here, they are their own checksum.
+            body = next(iter(files.values())).read()
+            answer = {"singleFile": {
+                "fileChecksum": body, "wrappingKey": "w", "referenceChecksum": "r", "size": len(body), "receipt": "c",
+            }}
+        elif url == self._document_root + "/ws/z/update/documents":
+            answer = self.commit(json)
+        else:  # Lists several folders.
+            answer = [self.get_node_data(item["drivewsid"]) for item in json]
+        return Mock(json=Mock(return_value=answer))
+
+    def commit(self, command):
+        """Give a file the contents that were sent before."""
+        remote_id = command["document_id"]
+        item = self.items[remote_id]
+        item.update(body=command["data"]["signature"], content=item["content"] + 1)
+        self.log.append(("update", self.path(remote_id)))
+        return {"status": {"status_code": 0}, "results": [{"status": {"status_code": 0}}]}
+
+    def _get_token_from_cookie(self):
+        return {}
+
+    def _get_upload_contentws_url(self, stream, zone, params):
+        return "unused", "https://content"
 
     def _raise_if_error(self, response):
         pass
@@ -124,11 +147,6 @@ class FakeICloud:
     def send_file(self, parent, stream, zone=None):
         self.log.append(("upload", self.path(self._new(parent, stream.name, stream.read()))))
 
-    def update_file(self, parent_node, node, stream):
-        item = self.items[node.data["drivewsid"]]
-        item.update(body=stream.read(), content=item["content"] + 1)
-        self.log.append(("update", self.path(node.data["drivewsid"])))
-
     def get_file(self, remote_id, zone=None, **kwargs):
         return Mock(iter_content=lambda size: iter([self.items[remote_id]["body"]]))
 
@@ -139,7 +157,6 @@ class CloudTestCase(test_driver.DesktopTestCase):
     def setUp(self):
         super().setUp()
         self.cloud = self.api.drive = FakeICloud()
-        self.engine._upload_new_version = self.cloud.update_file
 
     def have(self, *paths):
         """Put items on iCloud and sync them. Folders end with "/"; a file has its path as contents."""
@@ -631,10 +648,9 @@ class MovedFolderTests(CloudTestCase):
 
     def test_move_whose_upload_fails_is_not_sent_again(self):
         self.rename("/A/x", "/P/x2")
-        self.engine._upload_new_version = Mock(side_effect=RuntimeError("500"))
-        self.engine.sync_dirty_entries()
+        with patch.object(self.engine, "_upload_new_version", Mock(side_effect=RuntimeError("500"))):
+            self.engine.sync_dirty_entries()
         self.assertEqual(self.crawl()["conflicts"], 0)
-        self.engine._upload_new_version = self.cloud.update_file
         self.assert_everywhere({
             "/A": None, "/A/sub": None, "/A/sub/z": b"/A/sub/z", "/P": None, "/P/x2": b"/A/x", "/P/y": b"/P/y",
         })

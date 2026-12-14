@@ -313,7 +313,7 @@ class DeletedFileTests(OtherDeviceTestCase):
         for theirs in ([], [THEIRS]):
             with self.subTest(theirs=theirs):
                 self.write("/a", b"mine")
-                with patch.object(self.engine, "_upload_new_version", self.upload_without_answer):
+                with patch.object(self.cloud, "commit", self.commit_without_answer):
                     self.engine.sync_dirty_entries()
                 if theirs:
                     self.change_on_icloud("/a")
@@ -321,8 +321,8 @@ class DeletedFileTests(OtherDeviceTestCase):
                 self.assert_contents(*theirs)
                 self.have("/a")
 
-    def upload_without_answer(self, *args):
-        self.cloud.update_file(*args)
+    def commit_without_answer(self, command):
+        type(self.cloud).commit(self.cloud, command)
         raise ConnectionError("timed out")
 
 

@@ -234,10 +234,10 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
 
     def test_saved_here_and_changed_and_renamed_on_icloud_during_an_upload(self):
         self.write("/a", b"first")
-        update_file = self.cloud.update_file
+        upload = self.engine._upload_new_version
 
         def save_again(*args):
-            update_file(*args)
+            upload(*args)
             self.write("/a", b"second")
 
         def check():
@@ -248,16 +248,16 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
         self.meanwhile(self.state, "note_sent", check)
         self.engine.sync_dirty_entries()
         self.finish()
-        self.engine._upload_new_version = update_file
+        self.engine._upload_new_version = upload
         self.assert_contents(b"second", THEIRS)
 
     def test_renamed_and_created_again_during_an_upload(self):
         self.write("/a", b"first")
-        update_file = self.cloud.update_file
+        upload = self.engine._upload_new_version
 
         def replace(*args):
-            self.engine._upload_new_version = update_file
-            update_file(*args)
+            self.engine._upload_new_version = upload
+            upload(*args)
             self.rename("/a", "/a~")
             self.write("/a", b"second")
 
@@ -350,6 +350,29 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
                     if meta["path"].startswith("/x/")
                 }
                 self.cloud.move_items_to_trash = undone_meanwhile
+
+
+class ChangedOnICloudDuringAnUploadTests(ConcurrencyTestCase):
+    """Sending the contents of a big file takes minutes, and iCloud gives them to the file only after that."""
+
+    def upload_while(self, action):
+        self.have("/a")
+        self.write("/a", b"mine")
+        with patch.object(self.cloud, "_get_upload_contentws_url", lambda *args: (action(), "https://content")):
+            self.engine.sync_dirty_entries()
+
+    def test_changed(self):
+        self.upload_while(lambda: self.change_on_icloud("/a"))
+        self.assert_contents(b"mine", THEIRS)
+
+    def test_deleted(self):
+        self.upload_while(lambda: self.delete_on_icloud("/a"))
+        self.assert_contents(b"mine")
+
+    def test_renamed(self):
+        self.upload_while(lambda: self.cloud.items[self.cloud.find("/a")].update(name="b", structure=5))
+        self.settle()
+        self.assertEqual(self.cloud.tree(), {"/b": b"mine"})
 
 
 class NotListedTests(ConcurrencyTestCase):

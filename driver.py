@@ -4379,6 +4379,12 @@ class ICloudSyncEngine:
         }
         if sent.get("receipt"):  # absent for empty files
             data["receipt"] = sent["receipt"]
+        # That can take minutes, and iCloud would replace whatever it has by now.
+        latest = drive.get_node_data(node.data["drivewsid"], node.data.get("shareID"))
+        if self._answer_says_gone(latest) or (
+            latest.get("etag") and contents_version(latest["etag"]) != contents_version(node.data.get("etag"))
+        ):
+            raise RuntimeError("it was changed on iCloud during the upload")
         now = int(time.time() * 1000)
         response = drive.session.post(
             drive._document_root + f"/ws/{zone}/update/documents",

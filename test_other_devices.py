@@ -651,6 +651,18 @@ class MovedFileTests(OtherDeviceTestCase):
         self.write("/a", b"mine again")
         self.assert_contents(b"/A/x", b"/b", b"mine again")
 
+    def test_checked_after_an_upload_whose_answer_got_lost(self):
+        self.write("/a", b"mine")
+        self.write("/b", b"mine too")
+        with patch.object(self.cloud, "commit", lambda command: (type(self.cloud).commit(self.cloud, command), 1 / 0)):
+            self.engine.sync_dirty_entries()
+        self.move_on_icloud("/a", "/B/a")
+        self.move_on_icloud("/b", "/c")
+        self.crawl()
+        self.settle()
+        self.assertEqual(self.cloud.tree(), {
+            "/A": None, "/A/x": b"/A/x", "/B": None, "/B/C": None, "/B/a": b"mine", "/c": b"mine too"})
+
     def test_moved_to_a_folder_that_was_deleted(self):
         self.write("/a", b"mine")
         self.move_on_icloud("/a", "/B/C/a")

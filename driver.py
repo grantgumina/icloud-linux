@@ -2781,7 +2781,8 @@ class ICloudSyncEngine:
         if (
             uploaded
             and uploaded["dirty"]
-            and meta["path"] == (uploaded["synced_path"] or uploaded["path"])
+            # Another device may have renamed or moved it since.
+            and (existing or meta["path"] == (uploaded["synced_path"] or uploaded["path"]))
             and (
                 uploaded["sent_sha256"]
                 or (

@@ -1317,6 +1317,12 @@ class LocalMirror:
     def file_sha256(self, path):
         return sha256_file(self.local_path(path))
 
+    def has_only_zeros(self, path):
+        """Return True for a file like a placeholder: not empty, but without anything in it."""
+        with open(self.local_path(path), "rb") as handle:
+            chunks = iter(lambda: handle.read(IO_CHUNK_SIZE), b"")
+            return os.fstat(handle.fileno()).st_size > 0 and not any(chunk.strip(b"\0") for chunk in chunks)
+
 
 class RemoteCrawlError(RuntimeError):
     """The crawl could not read the remote root, so nothing from it may be applied."""
@@ -1674,7 +1680,8 @@ class ICloudSyncEngine:
         """Track what the mirror has at *path* as something new, and return its entry.
 
         A crash, or a save that older versions failed to finish, can leave
-        something there without one. The caller holds state.lock.
+        something there without one. If that is only a placeholder, it stays
+        untracked. The caller holds state.lock.
         """
         found = [path]
         while found:
@@ -1683,6 +1690,8 @@ class ICloudSyncEngine:
                 continue
             stats = self.mirror.stat_local(current)
             is_folder = self.mirror.is_dir(current)
+            if not is_folder and self.mirror.has_only_zeros(current):
+                continue
             self.state.upsert_entry(
                 {
                     "path": current,
@@ -2749,12 +2758,10 @@ class ICloudSyncEngine:
             drivewsid=meta.get("remote_drivewsid"),
             size=meta.get("size"),
         )
-        if self._is_directory_type(meta["type"]):
+        is_folder = self._is_directory_type(meta["type"])
+        if is_folder:
             self.mirror.ensure_dir(local_path)
-            hydrated = True
-        else:
-            self.mirror.materialize_placeholder(local_path, meta["size"], meta["mtime"])
-            hydrated = meta["size"] == 0
+        hydrated = is_folder or meta["size"] == 0
         self.state.upsert_entry(
             {
                 **meta,
@@ -2765,7 +2772,14 @@ class ICloudSyncEngine:
                 "synced_path": local_path,
             }
         )
-        if meta["type"] == "file" and not hydrated:
+        if not is_folder:
+            # After that is recorded, or a crash in between would leave zeros that count as contents.
+            try:
+                self.mirror.materialize_placeholder(local_path, meta["size"], meta["mtime"])
+            except Exception:
+                self.state.remove_entry(local_path)
+                raise
+        if not hydrated:
             self._schedule_download(local_path)
 
     def _remote_file_changed(self, entry, meta):
@@ -5019,7 +5033,8 @@ class ICloudFS(Fuse):
             if flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_TRUNC):
                 return self.create(path, 0o644, flags)
             with self.state.lock:
-                return 0 if self._is_untracked_file(path) else -errno.ENOENT
+                readable = self._is_untracked_file(path) and not self.mirror.has_only_zeros(path)
+                return 0 if readable else -errno.ENOENT
 
         entry = self.state.get_entry(path)
         if (

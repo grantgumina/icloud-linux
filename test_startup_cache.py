@@ -148,6 +148,21 @@ class InterruptedChangeTests(StartupTestCase):
                 self.assertEqual(self.fs.rename("/.tmp", path), -errno.EIO)
         self.assert_everywhere({"/.tmp": b"saved", "/a": b"/a", "/b": b"/b"})
 
+    def test_check_that_adds_a_file(self):
+        for owner, name in (("mirror", "materialize_placeholder"), ("state", "upsert_entry")):
+            with self.subTest(name=name):
+                self.cloud.add("/a", b"/a")
+                with patch.object(getattr(self, owner), name, side_effect=SystemExit), self.assertRaises(SystemExit):
+                    self.check()
+                self.restart()
+                self.assertIn(self.fs.rename("/a", "/b"), (0, -errno.ENOENT))
+                self.crawl()
+                found = self.local()
+                self.assertEqual(list(found.values()), [b"/a"])
+                self.assert_everywhere(found)
+                self.remove(*found)
+                self.assert_everywhere({})
+
     def test_change_that_was_never_recorded(self):
         for check_first in (False, True):
             with self.subTest(check_first=check_first):
@@ -241,6 +256,19 @@ class UntrackedTests(StartupTestCase):
         self.assert_everywhere({
             **self.expected, "/D/lost": b"theirs", "/Lost": b"a file",
             copies[0]: b"the only copy", copies[1]: None, copies[2]: None, copies[3]: b"y",
+        })
+
+    def test_placeholder_is_not_taken_for_contents(self):
+        self.mirror.materialize_placeholder("/D/zeros", 5, 1)
+        self.mirror.materialize_placeholder("/Lost/zeros", 5, 1)
+        self.assertEqual(self.read("/D/zeros"), -errno.ENOENT)
+        self.assertEqual(self.fs.rename("/D/zeros", "/D/found"), -errno.ENOENT)
+        self.rename("/Lost", "/Found")
+        self.cloud.add("/D/zeros", b"theirs")
+        self.remove("/Found/zeros")
+        self.remove("/D/lost")
+        self.assert_everywhere({
+            **self.expected, "/D/zeros": b"theirs", "/Found": None, "/Found/sub": None, "/Found/sub/y": b"y",
         })
 
     def test_rebuilt_state_makes_no_copies_of_what_icloud_has(self):

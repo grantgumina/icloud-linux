@@ -512,6 +512,10 @@ class SyncState:
                     retry_count INTEGER NOT NULL DEFAULT 0,
                     last_error TEXT
                 );
+                CREATE TABLE IF NOT EXISTS unfinished_renames (
+                    oldpath TEXT NOT NULL,
+                    newpath TEXT NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS idx_pending_ops_path
                     ON pending_ops(path);
                 CREATE INDEX IF NOT EXISTS idx_pending_ops_target_path
@@ -1175,6 +1179,19 @@ class SyncState:
                 (op, path, target_path, now),
             )
 
+    def begin_rename(self, oldpath, newpath):
+        """Note a rename in the mirror that is about to begin, so that the next start can undo it if it isn't finished."""
+        with self.transaction():
+            self.conn.execute("INSERT INTO unfinished_renames VALUES (?, ?)", (oldpath, newpath))
+
+    def end_rename(self):
+        with self.transaction():
+            self.conn.execute("DELETE FROM unfinished_renames")
+
+    def unfinished_renames(self):
+        with self.lock:
+            return [tuple(row) for row in self.conn.execute("SELECT oldpath, newpath FROM unfinished_renames").fetchall()]
+
     def _fetch_subtree(self, path):
         with self.lock:
             rows = self.conn.execute(
@@ -1799,6 +1816,7 @@ class ICloudSyncEngine:
         return self.track_untracked(path)
 
     def _reconcile_persistent_cache(self):
+        self._undo_unfinished_renames()
         self._forget_desktop_trash_entries()
         entries = self.state.list_entries()
         missing_files = 0
@@ -2751,19 +2769,31 @@ class ICloudSyncEngine:
     def renamed(self, oldpath, newpath):
         """Rename what the mirror has at *oldpath*, if anything, while the block changes the state to match.
 
-        If the block fails, neither is changed.
+        If the block fails, neither is changed. If the program is killed in
+        between, the next start undoes the rename.
         """
         with self.state.lock:
-            exists = self.mirror.exists(oldpath)
-            if exists:
-                self.mirror.rename_path(oldpath, newpath)
+            moved = False
+            self.state.begin_rename(oldpath, newpath)
             try:
+                if self.mirror.exists(oldpath):
+                    self.mirror.rename_path(oldpath, newpath)
+                    moved = True
                 with self.state.transaction():
                     yield
+                    self.state.end_rename()
             except Exception:
-                if exists:
+                if moved:
                     self.mirror.rename_path(newpath, oldpath)
+                self.state.end_rename()
                 raise
+
+    def _undo_unfinished_renames(self):
+        for oldpath, newpath in self.state.unfinished_renames():
+            if self.mirror.exists(newpath) and not self.mirror.exists(oldpath):
+                self.logger.warning("Renaming %s back to %s, as that was cut short", newpath, oldpath)
+                self.mirror.rename_path(newpath, oldpath)
+        self.state.end_rename()
 
     def _rename_like_icloud(self, oldpath, newpath):
         with self.renamed(oldpath, newpath):
@@ -5554,10 +5584,10 @@ class ICloudFS(Fuse):
                                 state.remove_subtree(newpath)
                     with sync_engine.renamed(oldpath, newpath):
                         state.rename_tree(oldpath, newpath, root_dirty=True)
+                        state.queue_op("rename", oldpath, newpath)
                     sync_engine.note_renamed(oldpath, newpath)
             if over_file:
                 return self._rename_over_file(oldpath, newpath)
-            state.queue_op("rename", oldpath, newpath)
             self._log_file_op("rename", oldpath, target_path=newpath)
             return 0
         except Exception as exc:

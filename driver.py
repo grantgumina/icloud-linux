@@ -1635,9 +1635,13 @@ class ICloudSyncEngine:
         self.not_applied = {}
         # Ids of deleted folders that kept the last upload pass from sending what is in them.
         self.folders_found_deleted = set()
-        # {iCloud id: when} what was sent since it was last checked that no
+        # {iCloud id: {"since": when it was sent, "ask_at": not before
+        # (monotonic)}} of what was sent since it was last checked that no
         # folder above it was deleted. Protected by state.lock.
         self.sent_unchecked = {}
+        # {iCloud id: (how often, when to ask again (monotonic))} of folders that
+        # iCloud gave no answer about when it was asked whether they were deleted.
+        self.unanswered = {}
         self.retired_lock = threading.Lock()
         # Held while listings are applied, so a crawl and a folder refresh
         # never interleave. Taken before state.lock, and never held during a
@@ -4023,7 +4027,7 @@ class ICloudSyncEngine:
             entry for entry in self.state.list_dirty_entries()
             if self._entry_allowed_to_sync(entry)
         ]
-        if not dirty_entries and not self.sent_unchecked:
+        if not dirty_entries and not self._unchecked_to_ask():
             return
 
         if self.auth_expired_since is not None or self.requests_pause.is_on():
@@ -4047,7 +4051,7 @@ class ICloudSyncEngine:
             for failed in put_off:
                 failed["put_off"] = False
         # One may have been deleted since, and then what was sent went to iCloud's trash too.
-        self._without_deleted_folders([])
+        self._without_deleted_folders([], ask_again=True)
 
     def _ready_to_send(self):
         """Return the changes that are to be sent now."""
@@ -4079,39 +4083,56 @@ class ICloudSyncEngine:
 
     def _note_sent(self, remote_drivewsid):
         """Note that something was added, changed or moved on iCloud, before that is recorded. The caller holds state.lock."""
-        self.sent_unchecked.setdefault(remote_drivewsid, int(time.time()))
+        self.sent_unchecked.setdefault(remote_drivewsid, {"since": int(time.time()), "ask_at": 0})
 
-    def _list_unchecked(self):
-        """Return the entries of what was sent, but not checked since. The caller holds state.lock."""
-        entries = [self.state.get_entry_by_remote_id(remote_id) for remote_id in self.sent_unchecked]
+    def _unchecked_to_ask(self):
+        """Return the ids of what was sent, but not checked since, if it is time for that."""
+        now = time.monotonic()
+        with self.state.lock:
+            return [remote_id for remote_id, sent in self.sent_unchecked.items() if now >= sent["ask_at"]]
+
+    def _entries_on_icloud(self, remote_ids):
+        """Return the entries with these ids, but for those deleted here. The caller holds state.lock."""
+        entries = [self.state.get_entry_by_remote_id(remote_id) for remote_id in remote_ids]
         return [entry for entry in entries if entry and not entry["tombstone"] and entry["synced_path"]]
 
     def _send_unchecked_again(self, folder):
         """Make what was sent to *folder* new, as that was deleted on iCloud. The caller holds state.lock."""
         place = (folder["synced_path"] or folder["path"]) + "/"
-        for entry in self._list_unchecked():
+        for entry in self._entries_on_icloud(self.sent_unchecked):
             if entry["synced_path"].startswith(place):
-                self.state.send_again(entry["path"], self.sent_unchecked[entry["remote_drivewsid"]])
+                self.state.send_again(entry["path"], self.sent_unchecked[entry["remote_drivewsid"]]["since"])
                 if not is_placeholder(entry):
                     self.state.clear_remote_identity(entry["path"])
 
-    def _without_deleted_folders(self, entries):
+    def _without_deleted_folders(self, entries, ask_again=False):
         """Return those of *entries* that aren't in a folder that was deleted on iCloud.
 
         iCloud accepts changes there, but nobody would see them. A full check
         is started instead: it finds what is elsewhere on iCloud by now, and has
         the folder created again for what is new in it, like what was sent to
         it since the last time this was called.
+
+        If iCloud can't say whether a folder was deleted, that doesn't keep
+        anything from being sent. It is asked again later, with *ask_again*.
         """
+        to_ask = self._unchecked_to_ask()
         with self.state.lock:
-            sent = self._list_unchecked()
-        deleted = self._deleted_folders(
-            [entry["path"] for entry in entries] + [entry["synced_path"] or "/" for entry in [*entries, *sent]]
+            sent = self._entries_on_icloud(to_ask)
+        deleted, unsure = self._deleted_folders(
+            [entry["path"] for entry in entries] + [entry["synced_path"] or "/" for entry in [*entries, *sent]], ask_again
         )
+        unsure = tuple((folder["synced_path"] or folder["path"]) + "/" for folder in unsure)
         with self.state.lock:
             for folder in deleted:
                 self._send_unchecked_again(folder)
-            self.sent_unchecked.clear()
+            unchecked = {entry["remote_drivewsid"] for entry in sent if entry["synced_path"].startswith(unsure)}
+            for remote_id in to_ask:
+                if remote_id in unchecked:
+                    ask_at = min((ask_at for _failures, ask_at in self.unanswered.values()), default=0)
+                    self.sent_unchecked[remote_id]["ask_at"] = ask_at
+                else:
+                    del self.sent_unchecked[remote_id]
         found = {folder["remote_drivewsid"] for folder in deleted}
         if found - self.folders_found_deleted:
             self.request_remote_refresh()
@@ -4128,8 +4149,12 @@ class ICloudSyncEngine:
                 left.append(entry)
         return left
 
-    def _deleted_folders(self, paths):
-        """Return the folders that *paths* are in, here or on iCloud, and that are in iCloud's trash."""
+    def _deleted_folders(self, paths, ask_again):
+        """Find the folders that *paths* are in, here or on iCloud.
+
+        Returns those that are in iCloud's trash, and those for which that
+        isn't known (see _ask_if_deleted()).
+        """
         places, folders = set(map(os.path.dirname, paths)), {}
         while places:
             places = places - {"/"}
@@ -4138,32 +4163,95 @@ class ICloudSyncEngine:
                     if folder and folder["remote_drivewsid"]:
                         folders[folder["remote_drivewsid"]] = folder
             places = {os.path.dirname(place) for place in places}
-        _answers, in_trash = self._look_up([self._node_from_entry(folder) for folder in folders.values()])
-        return [folder for remote_id, folder in folders.items() if remote_id in in_trash]
+        for remote_id in self.unanswered if ask_again else ():
+            folder = self.state.get_entry_by_remote_id(remote_id)
+            if folder:
+                folders[remote_id] = folder
+        _answers, in_trash, unsure = self._look_up(
+            [self._node_from_entry(folder) for folder in folders.values()],
+            lambda nodes: self._ask_if_deleted(nodes, ask_again),
+        )
+        return [[folder for remote_id, folder in folders.items() if remote_id in ids] for ids in (in_trash, unsure)]
 
-    def _look_up(self, nodes):
-        """Ask iCloud about *nodes* and all the folders above them, wherever they are by now.
+    def _look_up(self, nodes, ask):
+        """Ask iCloud about *nodes* and all the folders above them, wherever they are by now, with *ask*.
 
-        Returns {drivewsid: its answer} and the ids of those in iCloud's trash:
-        only what was deleted itself says so, not what is in a deleted folder.
+        Returns {drivewsid: its answer}; the ids of those in iCloud's trash:
+        only what was deleted itself says so, not what is in a deleted folder;
+        and the ids for which that isn't known, as *ask* left one out.
         """
-        answers, wanted = {}, nodes
-        while wanted:
-            for start in range(0, len(wanted), self.FOLDERS_PER_REQUEST):
-                some = wanted[start:start + self.FOLDERS_PER_REQUEST]
-                answers.update(dict.fromkeys((node.data["drivewsid"] for node in some), {}))
-                answers.update(self._request_folders(some))
+        answers, asked = {}, set()
+        while nodes:
+            asked.update(node.data["drivewsid"] for node in nodes)
+            for start in range(0, len(nodes), self.FOLDERS_PER_REQUEST):
+                answers.update(ask(nodes[start:start + self.FOLDERS_PER_REQUEST]))
             above = {data.get("parentId") for data in answers.values()} - {None, ROOT_DRIVEWSID, TRASH_PARENT_ID}
-            wanted = [DriveNode(self.drive, {"drivewsid": remote_id}) for remote_id in above - set(answers)]
+            nodes = [DriveNode(self.drive, {"drivewsid": remote_id}) for remote_id in above - asked]
 
-        def is_deleted(remote_id):
+        def top(remote_id):
             seen = set()
             while remote_id in answers and remote_id not in seen:
                 seen.add(remote_id)
                 remote_id = answers[remote_id].get("parentId")
-            return remote_id == TRASH_PARENT_ID
+            return remote_id
 
-        return answers, {remote_id for remote_id in answers if is_deleted(remote_id)}
+        tops = {remote_id: top(remote_id) for remote_id in asked}
+        return (
+            answers,
+            {remote_id for remote_id in asked if tops[remote_id] == TRASH_PARENT_ID},
+            {remote_id for remote_id in asked if tops[remote_id] in asked - set(answers)},
+        )
+
+    def _ask(self, nodes):
+        """Like _request_folders(), with {} for each one that iCloud doesn't know."""
+        return {**{node.data["drivewsid"]: {} for node in nodes}, **self._request_folders(nodes)}
+
+    def _ask_if_deleted(self, nodes, ask_again):
+        """Like _ask(), but leave out folders that iCloud gives no answer about, however it fails.
+
+        One of them makes the request for all fail, so they are asked about one
+        at a time then. Those without an answer are only asked about again with
+        *ask_again*, and after a longer wait each time. Raises if iCloud can't
+        be reached at all, or refuses the session.
+        """
+        first = [node for node in nodes if node.data["drivewsid"] not in self.unanswered]
+        waiting = [first] if first else []
+        if ask_again:
+            waiting += [
+                [node] for node in nodes
+                if time.monotonic() >= self.unanswered.get(node.data["drivewsid"], (0, math.inf))[1]
+            ]
+        answers = {}
+        while waiting and not self.requests_pause.is_on():
+            some = waiting.pop(0)
+            try:
+                answers.update(self._ask(some))
+            except Exception as exc:
+                category = self._note_api_error(exc, "folder check")
+                if category in ("auth", "terms", "environment"):
+                    raise
+                if category == "network":
+                    self._ask([DriveNode(self.drive, {"drivewsid": ROOT_DRIVEWSID})])  # Raises if it isn't about these.
+                if len(some) > 1 and category != "throttled":
+                    waiting = [[node] for node in some] + waiting
+                    continue
+                for node in some:
+                    self._note_unanswered(node.data["drivewsid"], exc)
+            else:
+                for node in some:
+                    self.unanswered.pop(node.data["drivewsid"], None)
+        return answers
+
+    def _note_unanswered(self, remote_id, exc):
+        failures = self.unanswered.get(remote_id, (0, 0))[0] + 1
+        wait = min(self.UPLOAD_RETRY_SECONDS * 2 ** (failures - 1), self.UPLOAD_RETRY_LIMIT_SECONDS)
+        self.unanswered[remote_id] = (failures, time.monotonic() + wait)
+        folder = self.state.get_entry_by_remote_id(remote_id)
+        self.logger.warning(
+            "Could not ask iCloud whether the folder %s was deleted (%s): changes in it are sent anyway",
+            folder["path"] if folder else remote_id,
+            _error_summary(exc),
+        )
 
     def _send_entries(self, dirty_entries):
         # What is in a folder is deleted before the folder.
@@ -4680,7 +4768,7 @@ class ICloudSyncEngine:
 
     def _moved_elsewhere(self, entry):
         """Return the iCloud item of *entry*, which isn't in its folder any more, and the folder it is in: None if deleted."""
-        answers, in_trash = self._look_up([self._node_from_entry(entry)])
+        answers, in_trash, _unsure = self._look_up([self._node_from_entry(entry)], self._ask)
         latest = answers[entry["remote_drivewsid"]]
         folder = latest.get("parentId")
         if not latest.get("etag") or entry["remote_drivewsid"] in in_trash or folder not in (ROOT_DRIVEWSID, *answers):

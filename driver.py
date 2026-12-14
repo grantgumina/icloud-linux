@@ -1420,6 +1420,8 @@ class ICloudSyncEngine:
     FOLDER_WAITS_WINDOW_SECONDS = 10
     FOLDER_SLOW_SECONDS = 30
     FOLDER_QUICK_SECONDS = 5
+    # How long opening a file doesn't check it after iCloud didn't answer such a check.
+    REVALIDATE_PAUSE_SECONDS = 30
     # A program that walks the whole drive opens every folder. Past this many
     # waiting folders, the rest are left to the next full crawl.
     OPENED_FOLDER_LIMIT = 200
@@ -1505,6 +1507,7 @@ class ICloudSyncEngine:
         self.revalidate_ttl_seconds = max(0, int(revalidate_ttl_seconds))
         self.revalidate_timeout_seconds = max(1, int(revalidate_timeout_seconds))
         self.revalidated_at = {}
+        self.revalidate_paused_until = 0
         # {drivewsid: when} for remote items this driver deleted or replaced, or
         # saw replaced. A crawl that was already running may have listed them.
         self.retired_remote_ids = {}
@@ -2000,7 +2003,14 @@ class ICloudSyncEngine:
         ):
             return False
 
+        def listed_recently():
+            age = time.time() - self.listed_at.get(entry["remote_drivewsid"], 0)
+            # If it is listed under another name, something else may have this one.
+            return 0 <= age < self.revalidate_ttl_seconds and self.state.is_in_place(path, entry["synced_path"])
+
         now = time.monotonic()
+        if now < self.revalidate_paused_until or listed_recently():
+            return False
         with self.revalidate_lock:
             last = self.revalidated_at.get(path)
             if last is not None and now - last < self.revalidate_ttl_seconds:
@@ -2011,8 +2021,13 @@ class ICloudSyncEngine:
         name = os.path.basename(path)
         request_started = time.monotonic()
         listed_at = time.time()
+
+        def check():
+            # The check of another file in the folder may have been waiting before this one.
+            return None if listed_recently() else self._refresh_child_meta(parent_path, name)
+
         try:
-            future = self.revalidate_executor.submit(self._refresh_child_meta, parent_path, name)
+            future = self.revalidate_executor.submit(check)
             meta = future.result(timeout=self.revalidate_timeout_seconds)
         except KeyError:
             # Gone (or renamed) remotely; the next metadata crawl handles that.
@@ -2020,12 +2035,18 @@ class ICloudSyncEngine:
             return False
         except Exception as exc:
             category = self._note_api_error(exc, "revalidate", path)
+            if isinstance(exc, FuturesTimeoutError):
+                future.cancel()
+            if isinstance(exc, FuturesTimeoutError) or category == "network":
+                self._pause_revalidation()
             self._log_sync(
                 "revalidate-failed",
                 level=logging.DEBUG if category in ("auth", "terms") else logging.WARNING,
                 path=path,
                 error=str(exc) or type(exc).__name__,
             )
+            return False
+        if meta is None:
             return False
         self._note_api_ok(request_started)
 
@@ -2086,6 +2107,8 @@ class ICloudSyncEngine:
         try:
             self.ensure_local_file(path)
         except Exception as exc:
+            if classify_icloud_error(exc) == "network":
+                self._pause_revalidation()
             with self.state.lock:
                 current = self.state.get_entry(path)
                 if (
@@ -2101,6 +2124,9 @@ class ICloudSyncEngine:
             return False
         self._log_sync("revalidate-refreshed", level=logging.INFO, path=path)
         return True
+
+    def _pause_revalidation(self):
+        self.revalidate_paused_until = time.monotonic() + self.REVALIDATE_PAUSE_SECONDS
 
     def _crawl_remote_snapshot(self, result=None):
         """Return {drivewsid: meta} for every remote entry the crawl could list.
@@ -4350,8 +4376,15 @@ class ICloudSyncEngine:
         parent = parent or self._remote_node_for_path(parent_path)
         if parent is None:
             raise RuntimeError(f"Missing remote parent: {parent_path}")
+        listed_at = time.time()
         children = parent.get_children(force=True)
         self._check_not_deleted(parent)
+        if self.revalidate_on_open:
+            # The files it shows to be current don't each need such a check when they are opened.
+            for child in children:
+                meta = self._node_to_meta(child, parent_path.rstrip("/") + "/" + child.name)
+                if self._is_unchanged_file(meta):
+                    self._note_listed(meta["remote_drivewsid"], listed_at)
         if find is None:
             child = next((child for child in children if child.name == child_name), None)
         else:

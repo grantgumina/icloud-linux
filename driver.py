@@ -1691,24 +1691,8 @@ class ICloudSyncEngine:
                 continue
 
             if exists:
-                stats = self.mirror.stat_local(path)
-                checksum = entry.get("local_sha256")
-                if entry["type"] == "file" and entry["hydrated"]:
-                    # Only recompute the SHA256 if size or mtime changed since
-                    # the last recorded sync — reading every file on startup is
-                    # the cause of the 4-minute / 11 GB memory blowup at boot.
-                    size_changed = stats.st_size != int(entry.get("size") or 0)
-                    mtime_changed = int(stats.st_mtime) != int(entry.get("mtime") or 0)
-                    if size_changed or mtime_changed or not checksum:
-                        checksum = self.mirror.file_sha256(path)
-                self.state.upsert_entry(
-                    {
-                        **entry,
-                        "size": stats.st_size,
-                        "mtime": int(stats.st_mtime),
-                        "local_sha256": checksum,
-                    }
-                )
+                if entry["hydrated"]:
+                    self._check_downloaded_file(entry)
                 continue
 
             missing_files += 1
@@ -1722,6 +1706,22 @@ class ICloudSyncEngine:
             missing_files,
         )
         self._report_untracked({entry["path"] for entry in entries})
+
+    def _check_downloaded_file(self, entry):
+        """Record at the start what a downloaded file is like now."""
+        path = entry["path"]
+        stats = self.mirror.stat_local(path)
+        found = {"size": stats.st_size, "mtime": int(stats.st_mtime)}
+        changed = any(entry[key] != value for key, value in found.items())
+        if entry["dirty"]:
+            if changed:
+                found["local_sha256"] = None  # The upload computes it.
+        elif changed or not entry["local_sha256"]:
+            # Only then, as reading every file would take minutes.
+            found["local_sha256"] = self.mirror.file_sha256(path)
+        # Each write is its own disk transaction, and nearly all files are unchanged.
+        if any(entry[key] != value for key, value in found.items()):
+            self.state.upsert_entry({**entry, **found})
 
     def _is_directory_type(self, node_type):
         return (node_type or "").lower() in DIRECTORY_NODE_TYPES

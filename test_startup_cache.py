@@ -1,6 +1,5 @@
 """What the start makes of the files that are already here, and what the checks after it do to them."""
 
-import os
 import unittest
 from unittest.mock import Mock
 
@@ -95,6 +94,18 @@ class UnchangedOnICloudTests(StartupTestCase):
         calls = self.cloud.get_file.call_count
         self.check_and_download()
         self.assertEqual(self.cloud.get_file.call_count, calls)
+
+    def test_nothing_is_written_for_unchanged_files(self):
+        self.have("/a", "/D/", "/D/b", "/empty")
+        self.have_placeholders("/c")
+        self.write("/a", b"saved")
+        self.change_on_icloud("/empty", b"")
+        self.assertEqual(self.fs.utime("/a", (1000, 1000)), 0)
+        self.engine.sync_dirty_entries()
+        self.check()
+        self.restart()
+        self.restart()
+        self.assertEqual(self.state.conn.total_changes, 0)
 
 
 if __name__ == "__main__":

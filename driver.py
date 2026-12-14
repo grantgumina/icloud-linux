@@ -6599,6 +6599,8 @@ iCloud Linux: Mount iCloud Drive as a FUSE filesystem
     fs.parse(errex=1)
     args = fs.cmdline[0]
     fs.config_path = args.config
+    # Or the kernel sends what a program writes in pieces of 4 KB, and recording each one takes far longer than writing it.
+    fs.fuse_args.add("big_writes")
 
     log_level = logging.DEBUG if args.debug else logging.INFO
     log_path = os.environ.get("ICLOUD_LOG_PATH", os.path.expanduser("~/.local/state/icloud-linux/icloud.log"))

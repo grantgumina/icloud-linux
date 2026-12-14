@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import test_placeholders
 from driver import TRASH_PARENT_ID
+from pyicloud.exceptions import PyiCloudAPIResponseException
 
 THEIRS = b"theirs, and longer"
 
@@ -392,6 +393,65 @@ class NotListedTests(ConcurrencyTestCase):
         self.delete_on_icloud("/A")
         self.engine._refresh_folders(["/A", "/B"])
         self.assertEqual(self.local(), {"/B": None, "/B/x": b"/A/x"})
+
+
+class ReplacedFileTests(ConcurrencyTestCase):
+    """A file that isn't downloaded, and that an app on another device saved as a new one."""
+
+    def setUp(self):
+        super().setUp()
+        self.have_placeholders("/a", "/D/", "/D/b")
+        answer = self.cloud.get_file
+
+        def get_file(remote_id, *args, **kwargs):
+            if self.cloud.path(remote_id).startswith(TRASH_PARENT_ID):
+                raise PyiCloudAPIResponseException("Document deleted", 409)
+            return answer(remote_id, *args, **kwargs)
+
+        self.cloud.get_file = Mock(side_effect=get_file)
+
+    def replace(self, path):
+        self.delete_on_icloud(path)
+        self.cloud.add(path, THEIRS)
+
+    def test_opened(self):
+        before = self.engine._crawl_remote_snapshot()
+        self.replace("/a")
+        self.assertEqual(self.read("/a"), THEIRS)
+        self.assertIsNone(self.engine.auth_expired_since)
+        # A crawl that is applied only now listed the old one.
+        self.engine._apply_remote_snapshot(before, crawl_started_at=1)
+        self.assertEqual(self.read("/a"), THEIRS)
+        self.assertEqual(self.cloud.get_file.call_count, 2)
+        self.assert_everywhere({"/D": None, "/D/b": b"/D/b", "/a": THEIRS})
+
+    def test_touched_or_in_a_folder_renamed_here(self):
+        self.assertEqual(self.fs.utime("/a", (1, 1)), 0)
+        self.replace("/a")
+        self.rename("/D", "/E")
+        self.replace("/D/b")
+        self.assertEqual(self.read("/a"), THEIRS)
+        self.assertEqual(self.read("/E/b"), THEIRS)
+        self.assert_everywhere({"/E": None, "/E/b": THEIRS, "/a": THEIRS})
+
+    def test_deleted_and_not_replaced(self):
+        self.delete_on_icloud("/a")
+        self.assertEqual(self.read("/a"), -errno.EIO)
+        self.assertEqual(self.cloud.get_file.call_count, 1)
+
+    def test_name_taken_by_a_file_that_is_known_here(self):
+        for path, name in (("/a", "c"), ("/D/b", "a")):
+            item = self.cloud.items[self.cloud.find(path)]
+            item.update(name=name, parent=self.cloud.find("/"), structure=2)
+        self.cloud.items[self.cloud.find("/c")]["parent"] = TRASH_PARENT_ID
+        self.assertEqual(self.read("/a"), -errno.EIO)
+        self.assert_everywhere({"/D": None, "/a": b"/D/b"})
+
+    def test_renamed_here_to_a_name_that_another_file_has(self):
+        self.rename("/a", "/c")
+        self.delete_on_icloud("/a")
+        self.cloud.add("/c", THEIRS)
+        self.assertEqual(self.read("/c"), -errno.EIO)
 
 
 class DownloadTests(ConcurrencyTestCase):

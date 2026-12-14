@@ -1801,9 +1801,47 @@ class ICloudSyncEngine:
                     return
                 if not entry["remote_drivewsid"]:
                     raise RuntimeError("neither iCloud nor this computer has its contents")
-                self._download(entry)
+                try:
+                    self._download(entry)
+                except Exception as exc:
+                    if classify_icloud_error(exc) != "other" or not self._find_replacement(entry):
+                        raise
             if self._needs_download(self.state.get_entry(path)):
                 raise RuntimeError("it keeps changing on iCloud while it is downloaded")
+
+    def _find_replacement(self, entry):
+        """Point the undownloaded file *entry* at the item that has taken its place on iCloud; return False if none has.
+
+        Many apps on other devices save a file as a new one that replaces the
+        old, which then can't be downloaded any more.
+        """
+        path, synced_path = entry["path"], entry["synced_path"]
+        if not synced_path or not self.state.is_in_place(path, synced_path):
+            return False  # Not sent yet: iCloud may have another file with this name.
+        listed_at = time.time()
+        try:
+            meta = self._refresh_child_meta(os.path.dirname(path), os.path.basename(path))
+        except Exception as exc:
+            self.logger.debug("Could not look for a new version of %s: %s", path, exc)
+            return False
+        if meta["type"] != "file" or meta["remote_drivewsid"] == entry["remote_drivewsid"]:
+            return False
+        with self.state.lock:
+            current = self.state.get_entry(path)
+            if (
+                not current
+                or not is_placeholder(current)
+                or current["remote_drivewsid"] != entry["remote_drivewsid"]
+                or current["synced_path"] != synced_path
+            ):
+                return True  # It was changed here or by a check meanwhile, so look at it again.
+            if self.state.get_entry_by_remote_id(meta["remote_drivewsid"]):
+                return False  # Another file here was renamed to this name: the next listing moves it.
+            self._log_sync("hydrate-replaced", path=path, new_drivewsid=meta["remote_drivewsid"])
+            self._retire_remote_id(entry["remote_drivewsid"], listed_at)
+            self._note_listed(meta["remote_drivewsid"], listed_at)
+            self._refresh_moved_placeholder(current, {**meta, "path": synced_path})
+        return True
 
     def _download(self, entry):
         """Download the file *entry*, and keep that unless it was deleted, replaced or changed meanwhile."""

@@ -1195,6 +1195,10 @@ class SyncState:
             self.conn.execute(
                 "UPDATE entries SET remote_etag = ? WHERE remote_drivewsid = ?", (etag, remote_drivewsid)
             )
+            for trashed in self.trashed_entries.values():
+                for entry in trashed:
+                    if entry["remote_drivewsid"] == remote_drivewsid:
+                        entry["remote_etag"] = etag
 
     def clear_remote_identity(self, path):
         with self.transaction():
@@ -4560,6 +4564,9 @@ class ICloudSyncEngine:
                         }
                     )
                 return
+            if latest is None:
+                # It may be in the local trash with its folder, and be restored.
+                state.set_remote_etag(meta["remote_drivewsid"], meta["remote_etag"])
             if latest is None or is_placeholder(latest):
                 raise RuntimeError("something else took its place during the upload")
             stayed = not latest["tombstone"] and state.is_in_place(latest["path"], place)

@@ -4209,8 +4209,8 @@ class ICloudSyncEngine:
         it since the last time this was called. A file that was deleted just
         before its new contents arrived is sent again as a new one.
 
-        If iCloud can't say whether a folder was deleted, that doesn't keep
-        anything from being sent. It is asked again later, with *ask_again*.
+        If iCloud can't say twice whether a folder was deleted, that doesn't
+        keep anything from being sent. It is asked again later, with *ask_again*.
         """
         to_ask = self._unchecked_to_ask()
         with self.state.lock:
@@ -4221,6 +4221,10 @@ class ICloudSyncEngine:
             ask_again,
             replaced,
         )
+        # One that was deleted when it was last asked about still is. After a
+        # first failure, it is asked once more before anything is sent to it.
+        deleted += [folder for folder in unsure if folder["remote_drivewsid"] in self.folders_found_deleted]
+        held = [folder for folder in unsure if self.unanswered.get(folder["remote_drivewsid"], (2, 0))[0] < 2]
         # Only these say when to ask next: others in unanswered may be gone by now, and would never be asked about.
         ask_at = min(
             (self.unanswered[folder["remote_drivewsid"]][1] for folder in unsure if folder["remote_drivewsid"] in self.unanswered),
@@ -4246,14 +4250,18 @@ class ICloudSyncEngine:
         if entries:
             self.folders_found_deleted = set()
         self.folders_found_deleted |= found
-        here = tuple(folder["path"] + "/" for folder in deleted)
-        there = tuple((folder["synced_path"] or folder["path"]) + "/" for folder in deleted)
+
+        def is_in(entry, folders):
+            return entry["path"].startswith(tuple(folder["path"] + "/" for folder in folders)) or (
+                entry["synced_path"] or ""
+            ).startswith(tuple((folder["synced_path"] or folder["path"]) + "/" for folder in folders))
+
         left = []
         for entry in entries:
-            if entry["path"].startswith(here) or (entry["synced_path"] or "").startswith(there):
+            if is_in(entry, deleted):
                 if not entry["tombstone"]:  # Then it is deleted already.
                     self._note_upload_blocked(entry["path"], "folder-deleted")
-            else:
+            elif not is_in(entry, held):
                 left.append(entry)
         return left
 
@@ -4427,17 +4435,16 @@ class ICloudSyncEngine:
         """Like _ask(), but leave out folders that iCloud gives no answer about, however it fails.
 
         One of them makes the request for all fail, so they are asked about one
-        at a time then. Those without an answer are only asked about again with
-        *ask_again*, and after a longer wait each time. Raises if iCloud can't
+        at a time then. Those without an answer are asked about once more, then
+        only with *ask_again*, and after a longer wait each time. Raises if iCloud can't
         be reached at all, or refuses the session.
         """
         first = [node for node in nodes if node.data["drivewsid"] not in self.unanswered]
         waiting = [first] if first else []
-        if ask_again:
-            waiting += [
-                [node] for node in nodes
-                if time.monotonic() >= self.unanswered.get(node.data["drivewsid"], (0, math.inf))[1]
-            ]
+        for node in nodes:
+            failures, ask_at = self.unanswered.get(node.data["drivewsid"], (0, math.inf))
+            if time.monotonic() >= ask_at and (ask_again or failures < 2):
+                waiting.append([node])
         answers = {}
         while waiting and not self.requests_pause.is_on():
             some = waiting.pop(0)

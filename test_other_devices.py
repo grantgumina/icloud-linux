@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import test_concurrent_changes
 from pyicloud.exceptions import PyiCloudAPIResponseException
-from requests.exceptions import ConnectTimeout
+from requests.exceptions import ConnectTimeout, ReadTimeout
 
 THEIRS = test_concurrent_changes.THEIRS
 
@@ -154,6 +154,37 @@ class ChangesInDeletedFolderTests(OtherDeviceTestCase):
                 self.engine.sync_dirty_entries()
             self.assertEqual(self.cloud.log, [])
             self.engine.request_remote_refresh.assert_called_once_with()
+
+    def test_no_answer_about_the_folder_once(self):
+        """Nothing is sent to it before iCloud was asked again, as a restart after that would lose it."""
+        self.now = time.monotonic()
+        for known in (False, True):
+            with self.subTest(known=known), patch("driver.time.monotonic", lambda: self.now):
+                self.engine.UPLOAD_RETRY_SECONDS = 60
+                self.write("/P/sub/new", b"mine")
+                self.write("/Work/a", b"changed")
+                self.delete_on_icloud("/P")
+                if known:
+                    self.engine.sync_dirty_entries()
+                details, folder = self.cloud.details, self.state.get_entry("/P")["remote_drivewsid"]
+
+                def answer(ids):
+                    if folder in ids:
+                        raise ReadTimeout("no answer")
+                    return details(ids)
+
+                self.cloud.log.clear()
+                with patch.object(self.cloud, "details", answer):
+                    self.engine.sync_dirty_entries()
+                    self.engine.sync_dirty_entries()
+                self.assertEqual(self.cloud.log, [] if known else [("update", "/Work/a")])
+                self.now += 61
+                self.engine.sync_dirty_entries()
+                self.assertNotIn("/P/sub/new", [path for _what, path in self.cloud.log])
+                self.settle()
+                self.assertEqual(self.cloud.tree()["/P/sub/new"], b"mine")
+                self.remove("/P/sub/new")
+                self.settle()
 
     def test_deleted_meanwhile(self):
         for change in self.each_change():

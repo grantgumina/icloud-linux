@@ -821,6 +821,51 @@ class UnfinishedFileTests(UploadTestCase):
         self.have("/big")
         self.assertIn(self.sent_while_written(3600), range(4, 8))
 
+    def downloads_while_kept_open(self, body, every=30, write_again=False):
+        """Change /big, keep it open for 20 minutes, with upload passes; return how often iCloud's version was downloaded."""
+        with patch.object(self.cloud, "get_file", wraps=self.cloud.get_file) as get_file:
+            self.assertEqual(self.fs.write("/big", body, 0), len(body))
+            for _ in range(1200 // every):
+                self.now += every
+                if write_again:
+                    self.assertEqual(self.fs.write("/big", body, 0), len(body))
+                self.engine.sync_dirty_entries()
+            return get_file.call_count
+
+    def test_kept_open_after_a_change_on_another_device(self):
+        for theirs in (THEIRS, b"mine"[::-1]):
+            with self.subTest(theirs=theirs):
+                self.have("/big")
+                self.fs.truncate("/big", 0)
+                self.change_on_icloud("/big", theirs)
+                self.assertLessEqual(self.downloads_while_kept_open(b"mine"), 1)
+                self.assertEqual(sorted(self.cloud.tree().values()), sorted([b"mine", theirs]))
+                self.assertEqual(self.state.list_dirty_entries(), [])
+                for path in self.local():
+                    self.remove(path)
+                self.settle()
+
+    def test_kept_open_after_an_answer_got_lost(self):
+        for write_again in (False, True):
+            with self.subTest(write_again=write_again):
+                self.have("/big")
+                self.write("/big", b"first")
+                commit = type(self.cloud).commit
+                with patch.object(self.cloud, "commit", lambda command: (commit(self.cloud, command), 1 / 0)):
+                    self.engine.sync_dirty_entries()
+                self.assertLessEqual(self.downloads_while_kept_open(b"second", write_again=write_again), 1)
+                self.assertEqual(self.cloud.tree(), {"/big": b"second"})
+                self.remove("/big")
+                self.settle()
+
+    def test_nothing_is_downloaded_while_it_is_written(self):
+        """iCloud has a version of the same size from another device."""
+        self.have("/big")
+        self.change_on_icloud("/big", b"1234")
+        self.fs.truncate("/big", 0)
+        self.assertEqual(self.downloads_while_kept_open(b"mine", write_again=True), 0)
+        self.assert_contents(b"mine", b"1234")
+
     def test_moved_out_of_a_deleted_folder(self):
         self.have("/A/", "/A/big")
         self.rename("/A/big", "/big")

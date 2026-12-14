@@ -4478,8 +4478,9 @@ class ICloudSyncEngine:
     def _sync_file(self, entry):
         if self._is_unfinished(entry["path"]):
             return
-        if entry["path"] in self.writing:
-            self.writing[entry["path"]] = (time.monotonic(), time.monotonic())
+        written = self.writing.get(entry["path"])
+        if written:  # The next limit begins now, but nothing is being written by this.
+            self.writing[entry["path"]] = (time.monotonic(), written[1])
         with self._syncing(entry["path"], entry["remote_drivewsid"]) as sent:
             self._sync_file_now(entry, sent)
 
@@ -4692,7 +4693,8 @@ class ICloudSyncEngine:
         # This may download iCloud's version, so not while holding a lock. It
         # may also be what was uploaded before the file was saved again here.
         checksum = remote_checksum = None
-        if current.type == "file" and (entry["sent_sha256"] or meta["size"] == version[1]):
+        being_written = entry["path"] in self._being_written()
+        if current.type == "file" and (entry["sent_sha256"] or (meta["size"] == version[1] and not being_written)):
             checksum, remote_checksum = self.mirror.file_sha256(entry["path"]), self._remote_checksum(current)
         uploaded = remote_checksum is not None and remote_checksum in (checksum, entry["sent_sha256"])
         with self.apply_lock, self.state.lock:
@@ -4703,9 +4705,8 @@ class ICloudSyncEngine:
                 or not latest["dirty"]
                 or any(latest[key] != entry[key] for key in ("remote_drivewsid", "remote_etag"))
                 or self._is_anothers(meta["remote_drivewsid"], latest)
-                or entry["path"] in self._being_written()
             ):
-                return True  # Renamed, deleted, settled by a check or not ready: the next pass looks again.
+                return True  # Renamed, deleted or settled by a check: the next pass looks again.
             if uploaded:
                 # Most likely an upload of ours whose answer got lost.
                 synced_path = self._beside(place, current.name)
@@ -4714,6 +4715,10 @@ class ICloudSyncEngine:
                 else:
                     self.state.note_sent(entry["path"], meta, synced_path)
                 self._log_sync("file-already-uploaded", path=entry["path"])
+                return True
+            if entry["path"] in self._being_written():
+                # The rest would end up in iCloud's version.
+                self._log_sync("upload-postponed", path=entry["path"], reason="being-written")
                 return True
             if same_item and self._is_unchanged_here(latest):
                 self._refresh_moved_placeholder({**latest, "dirty": False}, {**meta, "path": place})

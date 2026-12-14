@@ -2783,13 +2783,14 @@ class ICloudSyncEngine:
             and uploaded["dirty"]
             # Another device may have renamed or moved it since.
             and (existing or meta["path"] == (uploaded["synced_path"] or uploaded["path"]))
+            # What is new here has an id that isn't known yet.
+            and (uploaded["remote_drivewsid"] or self.state.get_entry_by_remote_id(meta["remote_drivewsid"]) is None)
             and (
                 uploaded["sent_sha256"]
                 or (
                     not uploaded["remote_drivewsid"]
                     and uploaded["type"] == meta["type"] == "file"
                     and uploaded["size"] == meta["size"]
-                    and self.state.get_entry_by_remote_id(meta["remote_drivewsid"]) is None
                 )
             )
         ):

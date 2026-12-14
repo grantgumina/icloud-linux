@@ -2009,7 +2009,8 @@ class ICloudSyncEngine:
             return 0 <= age < self.revalidate_ttl_seconds and self.state.is_in_place(path, entry["synced_path"])
 
         now = time.monotonic()
-        if now < self.revalidate_paused_until or listed_recently():
+        # If another program is writing to it, the rest would end up in the new version.
+        if now < self.revalidate_paused_until or path in self._being_written() or listed_recently():
             return False
         with self.revalidate_lock:
             last = self.revalidated_at.get(path)
@@ -2053,6 +2054,8 @@ class ICloudSyncEngine:
         with self.state.lock:
             fresh = self.state.get_entry(path)
             if not fresh or fresh["dirty"] or not fresh["hydrated"] or not self.mirror.exists(path):
+                return False
+            if path in self._being_written():
                 return False
             if meta["type"] != "file":
                 return False

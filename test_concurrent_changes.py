@@ -206,6 +206,16 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
         self.assertEqual(self.fs.rename("/f", "/A/x"), -errno.ENOENT)
         self.assertEqual(sorted(self.local()), ["/a", "/f"])
 
+    def test_opened_while_another_program_writes_to_it(self):
+        self.engine.revalidate_on_open, self.engine.revalidate_ttl_seconds = True, 0
+        self.fs.truncate("/a", 0)
+        self.fs.write("/a", b"mine", 0)
+        self.engine.sync_dirty_entries()
+        self.change_on_icloud("/a")
+        self.assertEqual(self.read("/a"), b"mine")
+        self.fs.write("/a", b" and more", 4)
+        self.assert_contents(b"mine and more", THEIRS)
+
     def test_file_that_a_check_has_just_added_is_opened_instead_of_created(self):
         # The arguments are those that fuse-python gives.
         self.cloud.add("/b", b"theirs")

@@ -444,5 +444,49 @@ class FailedSaveTests(OlderVersionTestCase):
         self.assertTrue(self.state.get_entry("/a")["tombstone"])
 
 
+class UnknownVersionTests(OlderVersionTestCase):
+    """Older versions could take the contents here for those iCloud has, although they differ."""
+
+    def check_kept(self, path, here, on_icloud):
+        self.crawl()
+        self.engine.sync_dirty_entries()
+        copy = next(found for found in self.local() if ".local-conflict-" in found)
+        self.assert_everywhere({path: on_icloud, copy: here})
+        self.remove(copy)
+        self.assert_everywhere({path: on_icloud})
+
+    def test_renamed_and_then_saved(self):
+        self.have("/a")
+        self.mirror.write("/a", b"saved here", 0)
+        self.upgrade(**{"/a": {"local_sha256": self.mirror.file_sha256("/a")}})
+        self.check_kept("/a", b"saved here", b"/a")
+
+    def test_saved_over_a_file_that_is_not_downloaded(self):
+        self.have_placeholders("/a")
+        self.mirror.remove_file("/a")
+        self.mirror.write("/a", b"saved here", 0)
+        self.upgrade()
+        self.check_kept("/a", b"saved here", b"/a")
+
+    def test_same_contents(self):
+        # iCloud reports another size for a package than that of its download.
+        self.have("/package", "/a", "/Excluded/", "/Excluded/b")
+        self.have_placeholders("/c")
+        self.engine.exclude_paths = ["/Excluded"]
+        self.upgrade(**{"/package": {"size": 1}, "/Excluded/b": {"size": 1}})
+        self.assertEqual([entry["path"] for entry in self.state.list_dirty_entries()], ["/package"])
+        get_file = self.cloud.get_file = Mock(side_effect=self.cloud.get_file)
+        for _ in range(2):
+            self.crawl()
+            self.engine.sync_dirty_entries()
+        self.assertEqual(self.state.list_dirty_entries(), [])
+        self.assertEqual(get_file.call_count, 2)  # For the comparison, and to download /c.
+        self.restart()
+        self.assertEqual(self.state.list_dirty_entries(), [])
+        self.assertEqual(self.local(), {
+            "/Excluded": None, "/Excluded/b": b"/Excluded/b", "/a": b"/a", "/c": b"/c", "/package": b"/package",
+        })
+
+
 if __name__ == "__main__":
     unittest.main()

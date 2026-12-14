@@ -1940,6 +1940,8 @@ class ICloudSyncEngine:
 
         Older versions could fail in the middle of a save by renaming, or of a
         rename. The new contents were then in the mirror, but not in the state.
+        They could also take the new contents of a file for those iCloud has,
+        when it was renamed and then saved. The size in the entry is iCloud's.
         """
         path = entry["path"]
         if not self.mirror.exists(path):
@@ -1965,6 +1967,17 @@ class ICloudSyncEngine:
                 self.track_untracked(path)
         elif entry["tombstone"] or (entry["dirty"] and not entry["hydrated"]):
             self.state.upsert_entry({**entry, **found, "tombstone": False, "local_sha256": None})
+        elif not entry["dirty"] and self._path_allowed(path) and not (
+            entry["hydrated"] and entry["size"] == found["size"]
+        ):
+            # This may not be the version that the entry is for. Have the next
+            # upload pass compare them, and keep both if they differ.
+            self.state.upsert_entry({
+                **entry, **found,
+                "remote_etag": (entry["remote_etag"] or "").split("::")[0] + "::unknown",
+                "local_sha256": None,
+                "sent_sha256": self.mirror.file_sha256(path),
+            })
 
     def _reconcile_entry(self, entry):
         """Bring the mirror in line with *entry*; return the type of what had to be made for that."""

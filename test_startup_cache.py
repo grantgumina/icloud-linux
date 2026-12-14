@@ -1,7 +1,8 @@
 """What the start makes of the files that are already here, and what the checks after it do to them."""
 
+import errno
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import test_placeholders
 from driver import ICloudSyncEngine, SyncState
@@ -106,6 +107,77 @@ class UnchangedOnICloudTests(StartupTestCase):
         self.restart()
         self.restart()
         self.assertEqual(self.state.conn.total_changes, 0)
+
+
+class InterruptedChangeTests(StartupTestCase):
+    """The program can be killed, or the computer lose power, between changing a file and recording that."""
+
+    def save_by_renaming(self, path, body):
+        """Save like many editors, and be killed right after the file was replaced."""
+        self.write("/.tmp", body)
+        with patch.object(self.state, "replace_file", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.fs.rename("/.tmp", path)
+        self.restart()
+
+    def test_saved_by_renaming(self):
+        self.have("/a")
+        self.save_by_renaming("/a", b"saved")
+        self.assertEqual(self.local(), {"/a": b"saved"})
+        self.assert_everywhere({"/a": b"saved"})
+
+    def test_saved_by_renaming_over_a_file_that_is_not_downloaded(self):
+        self.have_placeholders("/a", "/b")
+        self.save_by_renaming("/a", b"saved")
+        self.assert_everywhere({"/a": b"saved", "/b": b"/b"})
+
+        self.change_on_icloud("/b")
+        self.check()
+        self.write("/.tmp", b"saved")
+        with patch.object(self.mirror, "rename_path", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.fs.rename("/.tmp", "/b")
+        self.restart()
+        self.assertFalse(self.is_downloaded("/b"))
+        self.assertEqual(self.read("/b"), b"theirs, and longer")
+
+    def test_save_that_fails_changes_nothing(self):
+        self.have("/a")
+        self.have_placeholders("/b")
+        self.write("/.tmp", b"saved")
+        for path in ("/a", "/b"):
+            with patch.object(self.mirror, "rename_path", side_effect=OSError(errno.EIO, "broken")):
+                self.assertEqual(self.fs.rename("/.tmp", path), -errno.EIO)
+        self.assert_everywhere({"/.tmp": b"saved", "/a": b"/a", "/b": b"/b"})
+
+    def test_change_that_was_never_recorded(self):
+        for check_first in (False, True):
+            with self.subTest(check_first=check_first):
+                self.have("/a")
+                self.mirror.write("/a", b"half a sa", 0)
+                self.restart()
+                self.assertFalse(self.is_downloaded("/a"))
+                if check_first:
+                    self.check()
+                copy = next(path for path in self.local() if path != "/a")
+                self.assertIn(".local-conflict-", copy)
+                self.assertEqual(self.read("/a"), b"/a")
+                self.assert_everywhere({"/a": b"/a", copy: b"half a sa"})
+                self.remove("/a")
+                self.remove(copy)
+                self.assert_everywhere({})
+
+    def test_changed_and_excluded_since(self):
+        self.have("/Big/", "/Big/a")
+        self.mirror.write("/Big/a", b"changed", 0)
+        self.engine.exclude_paths = ["/Big"]
+        self.restart()
+        self.assertEqual(self.local(), {"/Big": None, "/Big/a": b"changed"})
+
+    def test_touched_or_changed_file_is_sent(self):
+        self.have("/a")
+        self.assertEqual(self.fs.utime("/a", (1, 1)), 0)
+        self.mirror.write("/a", b"changed", 0)
+        self.restart()
+        self.assert_everywhere({"/a": b"changed"})
 
 
 if __name__ == "__main__":

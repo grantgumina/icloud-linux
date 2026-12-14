@@ -1708,17 +1708,25 @@ class ICloudSyncEngine:
         self._report_untracked({entry["path"] for entry in entries})
 
     def _check_downloaded_file(self, entry):
-        """Record at the start what a downloaded file is like now."""
+        """Find out at the start whether a file was changed while nobody recorded that."""
         path = entry["path"]
         stats = self.mirror.stat_local(path)
         found = {"size": stats.st_size, "mtime": int(stats.st_mtime)}
         changed = any(entry[key] != value for key, value in found.items())
+        known = entry["local_sha256"]
         if entry["dirty"]:
             if changed:
                 found["local_sha256"] = None  # The upload computes it.
-        elif changed or not entry["local_sha256"]:
+        elif changed or not known:
             # Only then, as reading every file would take minutes.
             found["local_sha256"] = self.mirror.file_sha256(path)
+            if known and known != found["local_sha256"] and entry["remote_drivewsid"] and self._path_allowed(path):
+                # A change that was cut short, for example by a crash, or a
+                # damaged file: keep it, but not in place of what iCloud has.
+                with self.state.lock:
+                    self._resolve_conflict(entry)
+                    self._materialize_remote_entry(entry)
+                return
         # Each write is its own disk transaction, and nearly all files are unchanged.
         if any(entry[key] != value for key, value in found.items()):
             self.state.upsert_entry({**entry, **found})
@@ -2591,6 +2599,7 @@ class ICloudSyncEngine:
                 "hydrated": hydrated,
                 "dirty": False,
                 "tombstone": False,
+                "local_sha256": None,
                 "synced_path": local_path,
             }
         )
@@ -5212,7 +5221,16 @@ class ICloudFS(Fuse):
                 source, target = self.state.get_entry(oldpath), self.state.get_entry(newpath)
                 ready = source and target and not is_placeholder(source) and target["type"] == "file"
                 if ready:
-                    self.mirror.rename_path(oldpath, newpath)
+                    if not target["dirty"] or is_placeholder(target):
+                        # First, so that a crash in between can't leave a change that nobody knows of.
+                        if is_placeholder(target):
+                            self.mirror.remove_tree(newpath)  # Its zeros would count as contents.
+                        self.state.mark_dirty(newpath, new_contents=True)
+                    try:
+                        self.mirror.rename_path(oldpath, newpath)
+                    except Exception:
+                        self.state.upsert_entry(target)
+                        raise
                     stats = self.mirror.stat_local(newpath)
                     self.state.replace_file(
                         oldpath, newpath, stats.st_size, int(stats.st_mtime), source["local_sha256"]

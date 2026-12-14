@@ -1365,7 +1365,6 @@ class RetryTests(UploadTestCase):
             self.passes(60)
         self.assertEqual(self.cloud.tree(), {"/other": b"/other", "/z": b"/z"})
 
-
     def always_throttled(self, *paths):
         """Have iCloud answer 503 to each upload, rename or delete of these."""
         refuse = PyiCloudAPIResponseException("no", 503)
@@ -1403,6 +1402,19 @@ class RetryTests(UploadTestCase):
 
     def test_sync_now_with_some_that_are_always_throttled(self):
         self.assert_others_are_sent(lambda: [self.engine.run_manual_sync() for _ in range(4)])
+
+    def test_many_that_are_always_throttled(self):
+        """The others wait for one of them in each pass, not for all in turn."""
+        bad = ["/bad%d" % number for number in range(10)]
+        self.always_throttled(*bad)
+        for path in bad:
+            self.write(path, b"bad")
+        self.passes(3600)
+        for number in range(5):
+            self.write("/good%d" % number, b"good")
+            self.passes(90)
+            self.assertIn("/good%d" % number, self.cloud.tree())
+            self.passes(600)
 
     def test_what_waited_is_sent_in_the_same_pass(self):
         """Offline, the first change stops each pass. Others need it: what is in a new folder, or the delete of an old one."""

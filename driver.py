@@ -4142,8 +4142,8 @@ class ICloudSyncEngine:
             put_off = [failed for failed in self.failed_uploads.values() if failed["put_off"]]
             if not put_off:
                 break
-            for failed in put_off:
-                failed["put_off"] = False
+            # One at a time, the one that waited longest first: each may stop the pass again.
+            min(put_off, key=lambda failed: failed["pass"])["put_off"] = False
         # One may have been deleted since, and then what was sent went to iCloud's trash too.
         self._without_deleted_folders([], ask_again=True)
 

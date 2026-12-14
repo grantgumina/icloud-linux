@@ -5055,6 +5055,10 @@ class ICloudSyncEngine:
                 raise RuntimeError(f"Remote parent not available for {local_parent}")
             if node.data.get("parentId") != destination.data["drivewsid"]:
                 self._send_change(entry, node, "move", lambda: self.drive.move_nodes_to_node([node], destination))
+                if node.data.get("parentId") != destination.data["drivewsid"]:
+                    # It says OK, but does nothing. The next check undoes the move here (see _undo_opposite_move()).
+                    self.request_remote_refresh()
+                    raise RuntimeError("iCloud left it where it was, as it has the new folder inside this one")
             # Noted at once: if what follows fails, only that is left to do.
             entry = self._note_moved(entry, node, new_parent)
         if old_name != new_name:

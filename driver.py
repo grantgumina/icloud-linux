@@ -403,6 +403,8 @@ def write_sync_marker(path, result, started_at, started_monotonic):
     if result.get("advice"):
         # What to do about the error; sync.py prints it instead of its own hint.
         marker["advice"] = result["advice"]
+    if result.get("files_being_written"):
+        marker["files_being_written"] = int(result["files_being_written"])  # Part of uploads_remaining.
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".sync_done.")

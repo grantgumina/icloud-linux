@@ -2,6 +2,7 @@
 
 import contextlib
 import errno
+import json
 import os
 import sqlite3
 import tempfile
@@ -880,9 +881,12 @@ class UnfinishedFileTests(UploadTestCase):
         self.sent_while_written(20)
         result = self.engine.run_manual_sync()
         self.assertEqual((result["ok"], result["uploads_remaining"], result["files_being_written"]), (False, 1, 1))
-        self.assertEqual(
-            sync.failure_reasons(result), ["1 file is still being written by a program and will be uploaded after that"]
-        )
+        # What 'icloudctl sync' says comes from the marker file.
+        with tempfile.TemporaryDirectory() as folder:
+            driver.write_sync_marker(folder + "/sync_done", result, time.time(), time.monotonic())
+            with open(folder + "/sync_done", encoding="utf-8") as marker:
+                reasons = sync.failure_reasons(json.load(marker))
+        self.assertEqual(reasons, ["1 file is still being written by a program and will be uploaded after that"])
 
 
 if __name__ == "__main__":

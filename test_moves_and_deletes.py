@@ -38,6 +38,8 @@ class FakeICloud:
         self.log = []  # What was done, as (what, path before it).
         self.refuse = set()  # Such changes are answered with UNKNOWN.
         self.serial = itertools.count(1)
+        self.token = 0  # The cookie has another one after each answer.
+        self.tokens = set()  # Those that uploads began with.
         self.clock = itertools.count(1767225600)  # When other devices save something; 2026-01-01.
 
     def add(self, path, body=None):
@@ -150,7 +152,8 @@ class FakeICloud:
     def root(self):
         return DriveNode(self, self.get_node_data(ROOT_DRIVEWSID))
 
-    def post(self, url, json=None, files=None, **kwargs):
+    def post(self, url, json=None, files=None, params=None, **kwargs):
+        self.token += 1
         if files:  # The contents of a file, which change nothing yet. Here, they are their own checksum.
             body = next(iter(files.values())).read()
             answer = {"singleFile": {
@@ -158,6 +161,8 @@ class FakeICloud:
                 **({"receipt": "c"} if body else {}),
             }}
         elif url == self._document_root + "/ws/%s/update/documents" % ZONE:
+            if params["token"] not in self.tokens:
+                raise NotKnown("another token than the upload began with")
             answer = self.commit(json)
         elif url == self.service_root + "/retrieveItemDetailsInFolders":
             answer = self._list([item["drivewsid"] for item in json])
@@ -200,9 +205,11 @@ class FakeICloud:
         return {"results": [{"status": {"status_code": 5, "error_message": "full"}}]}
 
     def _get_token_from_cookie(self):
-        return {}
+        return {"token": self.token}
 
     def _get_upload_contentws_url(self, stream, zone, params):
+        self.token += 1
+        self.tokens.add(params["token"])
         return "new-%d" % next(self.serial), "https://content"
 
     def _raise_if_error(self, response):

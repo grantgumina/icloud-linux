@@ -4922,7 +4922,7 @@ class ICloudSyncEngine:
                 upload_started = time.monotonic()
                 stream = NamedFileStream(handle, os.path.basename(entry["path"]))
                 zone = entry["remote_zone"] or parent_node.data["zone"]
-                document_id, data = self._send_contents(stream, zone)
+                contents = self._send_contents(stream, zone)
             self._note_api_ok(upload_started)
             # Sending them can take minutes. iCloud replaces whatever it has by now,
             # and adds files to folders that were deleted.
@@ -4932,7 +4932,7 @@ class ICloudSyncEngine:
                 return
             with self.state.lock:
                 self.state.set_sent_checksum(sent["path"], checksum)
-            meta = self._commit(parent_node, entry, document_id, data)
+            meta = self._commit(parent_node, entry, contents)
             self._record_sent(entry, sent, place, meta, time.time(), checksum=checksum, version=version)
             self._log_sync("file-sync-complete", path=entry["path"], size=meta.get("size"))
         except Exception as exc:
@@ -5132,16 +5132,17 @@ class ICloudSyncEngine:
             return sha256_chunks(response.iter_content(IO_CHUNK_SIZE))
 
     def _send_contents(self, stream, zone):
-        """Send the contents of a file, which changes nothing yet; return an id and iCloud's answer for _commit()."""
+        """Send the contents of a file, which changes nothing yet; return what _commit() needs."""
         drive = self.drive
+        # As pyicloud does, use the same token to the end: each answer can change the cookie.
         params = {**drive.params, **drive._get_token_from_cookie()}
         document_id, url = drive._get_upload_contentws_url(stream, zone, params)
         response = drive.session.post(url, files={stream.name: stream})
         drive._raise_if_error(response)
-        return document_id, response.json()["singleFile"]
+        return document_id, response.json()["singleFile"], params
 
-    def _commit(self, folder, entry, document_id, sent):
-        """Make contents that were *sent* the next version of *entry*, or a new file in *folder*; return its meta.
+    def _commit(self, folder, entry, contents):
+        """Make *contents* that were sent the next version of *entry*, or a new file in *folder*; return its meta.
 
         pyicloud can only add files, and doesn't look at whether iCloud did
         that. This updates them, so iCloud has the old version until it has the
@@ -5149,6 +5150,7 @@ class ICloudSyncEngine:
         """
         drive, name, remote_id = self.drive, os.path.basename(entry["path"]), entry["remote_drivewsid"]
         zone = entry["remote_zone"] if remote_id else folder.data["zone"]
+        document_id, sent, params = contents
         if remote_id:
             document_id = entry["remote_docwsid"]
         data = {
@@ -5168,7 +5170,7 @@ class ICloudSyncEngine:
         def commit():
             response = drive.session.post(
                 drive._document_root + f"/ws/{zone}/update/documents",
-                params={**drive.params, **drive._get_token_from_cookie()},
+                params=params,
                 headers={"Content-Type": "text/plain"},
                 json={
                     "command": "modify_file" if remote_id else "add_file",

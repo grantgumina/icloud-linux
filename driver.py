@@ -4292,9 +4292,18 @@ class ICloudSyncEngine:
                 nodes.append(self._node_from_entry(folder))
 
         def ask(nodes):
-            # One of those without an answer would make the request for all fail.
-            skipped = self.unanswered.keys() - {remote_id}
-            return self._ask([node for node in nodes if node.data["drivewsid"] not in skipped])
+            doubtful = self.unanswered.keys() - {remote_id}
+            others = [node for node in nodes if node.data["drivewsid"] not in doubtful]
+            if len(others) < len(nodes):
+                try:  # Most likely, only a single answer got lost.
+                    answers = self._ask(nodes)
+                except Exception as exc:
+                    self.logger.debug("No answer about the folders of %s: %s", entry["path"], _error_summary(exc))
+                else:
+                    for node in nodes:
+                        self.unanswered.pop(node.data["drivewsid"], None)
+                    return answers
+            return self._ask(others)  # One without an answer makes the request for all fail.
 
         answers, in_trash, _unsure = self._look_up(nodes, ask)
         item = answers[remote_id]

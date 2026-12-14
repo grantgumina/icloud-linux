@@ -193,6 +193,19 @@ class CheckedJustBeforeItIsReplacedTests(UploadTestCase):
         self.assertNotIn(b"mine", [item.get("body") for item in self.cloud.items.values()])
         self.assert_everywhere({"/A": None, "/A/new": b"mine"})
 
+    def test_folder_deleted_after_one_answer_about_it_got_lost(self):
+        self.have("/A/", "/A/a")
+        for path in ("/A/a", "/A/new"):
+            with self.subTest(path=path):
+                mine = b"mine, at " + path.encode()
+                self.write(path, mine)
+                self.engine._note_unanswered(self.cloud.find("/A"), ConnectionError("lost"))
+                self.while_contents_are_sent(lambda: self.delete_on_icloud("/A"))
+                self.assertNotIn(mine, [item.get("body") for item in self.cloud.items.values()])
+                self.assertEqual(self.engine.unanswered, {})
+                self.assert_everywhere({"/A": None, path: mine})
+                self.remove(path)
+
     def test_moved(self):
         self.have("/A/", "/a")
         self.write("/a", b"mine")

@@ -1,12 +1,15 @@
-"""What happens to files and folders while they are sent to iCloud."""
+"""What happens to files and folders while they are sent to iCloud, and when its answer gets lost."""
 
 import contextlib
 import os
+import sqlite3
+import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_concurrent_changes
+from driver import TRASH_PARENT_ID, SyncState
 
 THEIRS = b"theirs, and longer"
 
@@ -349,6 +352,164 @@ class TakenNameTests(UploadTestCase):
         self.rename("/a", "/b")
         self.change_on_icloud("/a")
         self.assert_contents(b"mine", THEIRS)
+
+    def test_folder_created_here_and_on_another_device(self):
+        for check_first in (False, True):
+            self.fs.mkdir("/A", 0o755)
+            self.write("/A/x", b"mine")
+            self.write("/A/y", b"mine too")
+            self.cloud.add("/A")
+            self.cloud.add("/A/x", THEIRS)
+            if check_first:
+                self.crawl()
+            self.assert_contents(b"mine", b"mine too", THEIRS)
+            self.assertEqual([path for path, body in self.local().items() if body is None], ["/A"])
+            self.remove("/A")
+            self.assert_everywhere({})
+
+
+class LostAnswerTests(UploadTestCase):
+    """iCloud has got the upload, but the answer, or the listing that should show it, never arrived."""
+
+    def lose_the_answer(self, action=lambda: None):
+        self.during_the_upload(action, fail=True)
+        self.engine.logger.error.assert_called_once()
+        self.engine.logger.error.reset_mock()
+
+    def test_checked_before_the_next_upload(self):
+        self.have("/a")
+        for path in ("/a", "/new"):
+            for check in (self.crawl, lambda: self.engine._refresh_folders(["/"]), lambda: None):
+                for again in (False, True):
+                    with self.subTest(path=path, again=again):
+                        self.write(path, b"first")
+                        self.lose_the_answer()
+                        if again:
+                            self.write(path, b"second")
+                        check()
+                        check()
+                        self.assert_everywhere({"/a": b"/a", path: b"second" if again else b"first"}, passes=3)
+                        if path == "/new":
+                            self.remove("/new")
+                            self.assert_everywhere({"/a": b"/a"})
+                        else:
+                            self.write("/a", b"/a")
+                            self.assert_everywhere({"/a": b"/a"})
+
+    def test_restarted_and_saved_again(self):
+        self.have("/a")
+        self.write("/a", b"first")
+        self.lose_the_answer()
+        self.state = self.engine.state = self.fs.state = SyncState(self.state.db_path)
+        self.engine._reconcile_persistent_cache()
+        self.write("/a", b"second")
+        self.crawl()
+        self.assert_everywhere({"/a": b"second"}, passes=3)
+
+    def test_renamed_meanwhile(self):
+        self.have("/a", "/D/")
+        for old, new in (("/a", "/b"), ("/b", "/D/c")):
+            with self.subTest(new=new):
+                self.write(old, b"edited " + new.encode())
+                self.lose_the_answer(lambda: self.rename(old, new))
+                self.crawl()
+                self.assert_everywhere({"/D": None, new: b"edited " + new.encode()})
+                self.engine.logger.error.assert_not_called()
+
+    def test_renamed_to_where_its_old_name_is_taken(self):
+        self.have("/a", "/D/", "/D/a")
+        self.write("/D/a", b"edited")
+        self.lose_the_answer(lambda: self.rename("/D/a", "/b"))
+        self.assert_everywhere({"/D": None, "/a": b"/a", "/b": b"edited"})
+
+    def test_deleted_meanwhile(self):
+        self.have("/a")
+        self.write("/a", b"edited")
+        self.lose_the_answer(lambda: self.remove("/a"))
+        self.assertEqual(self.crawl()["added"], 0)
+        self.assert_everywhere({})
+
+    def test_rename_or_move(self):
+        self.have("/a", "/D/", "/F/", "/F/x")
+        for old, new in (("/a", "/b"), ("/b", "/D/b"), ("/D/b", "/a"), ("/F", "/G"), ("/G", "/D/G"), ("/D/G", "/F")):
+            for check in (self.crawl, lambda: None):
+                with self.subTest(new=new, check=check.__name__):
+                    before = self.local()
+                    self.rename(old, new)
+                    expected = self.local()
+                    self.lose_the_answer()
+                    check()
+                    self.assert_everywhere(expected)
+                    self.engine.logger.error.assert_not_called()
+                    self.rename(new, old)
+                    self.assert_everywhere(before)
+            self.rename(old, new)
+            self.assert_everywhere(expected)
+
+    def test_renamed_file_that_another_device_changed(self):
+        self.have("/a")
+        self.rename("/a", "/b")
+        self.lose_the_answer()
+        self.change_on_icloud("/b")
+        self.write("/b", b"mine")
+        self.assert_contents(b"mine", THEIRS)
+
+    def test_folder_created(self):
+        for check in (self.crawl, lambda: None):
+            self.fs.mkdir("/A", 0o755)
+            self.write("/A/x", b"x")
+            self.lose_the_answer()
+            check()
+            self.assert_everywhere({"/A": None, "/A/x": b"x"})
+            self.engine.logger.error.assert_not_called()
+            self.remove("/A")
+            self.assert_everywhere({})
+
+    def test_changed_by_another_device_too(self):
+        self.have("/a", "/b")
+        for path in ("/a", "/b"):
+            self.write(path, b"mine, " + path.encode())
+            self.lose_the_answer()
+            self.change_on_icloud(path)
+        self.rename("/b", "/c")
+        self.assert_contents(b"mine, /a", b"mine, /b", THEIRS, THEIRS)
+
+    def test_upload_that_really_failed(self):
+        self.have("/a", "/b")
+        for path in ("/a", "/b"):
+            self.write(path, b"mine")
+        with patch.object(self.engine, "_upload_new_version", Mock(side_effect=ConnectionError("offline"))):
+            self.engine.sync_dirty_entries()
+        self.rename("/b", "/c")
+        self.change_on_icloud("/a")
+        self.assert_contents(b"mine", b"mine", THEIRS)
+
+    def test_deleted_on_icloud_meanwhile(self):
+        self.have("/a", "/b")
+        for path in ("/a", "/b"):
+            self.write(path, b"mine, " + path.encode())
+            self.lose_the_answer()
+            self.cloud.items[self.cloud.find(path)]["parent"] = TRASH_PARENT_ID
+        self.rename("/b", "/c")
+        self.assert_contents(b"mine, /a", b"mine, /b")
+
+
+class UpgradeTests(unittest.TestCase):
+    def test_database_of_an_older_version(self):
+        with tempfile.TemporaryDirectory(prefix="icloud-linux-test-") as root:
+            path = os.path.join(root, "state.sqlite3")
+            SyncState(path).conn.close()
+            conn = sqlite3.connect(path)
+            conn.execute("ALTER TABLE entries DROP COLUMN sent_sha256")
+            conn.execute("INSERT INTO entries (path, type, parent_path, dirty) VALUES ('/a', 'file', '/', 1)")
+            conn.commit()
+            conn.close()
+            for _ in range(2):
+                state = SyncState(path)
+                self.assertIsNone(state.get_entry("/a")["sent_sha256"])
+                state.upsert_entry(state.get_entry("/a"))
+                self.assertEqual([entry["path"] for entry in state.list_dirty_entries()], ["/a"])
+                state.conn.close()
 
 
 if __name__ == "__main__":

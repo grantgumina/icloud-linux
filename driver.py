@@ -439,7 +439,8 @@ class SyncState:
                     tombstone INTEGER NOT NULL DEFAULT 0,
                     local_sha256 TEXT,
                     last_synced_at INTEGER,
-                    synced_path TEXT
+                    synced_path TEXT,
+                    sent_sha256 TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_entries_remote_drivewsid
                     ON entries(remote_drivewsid);
@@ -464,6 +465,9 @@ class SyncState:
             }
             if "remote_shareid" not in columns:
                 self.conn.execute("ALTER TABLE entries ADD COLUMN remote_shareid TEXT")
+            if "sent_sha256" not in columns:
+                # The checksum of contents that were sent, until it is known that iCloud has them.
+                self.conn.execute("ALTER TABLE entries ADD COLUMN sent_sha256 TEXT")
             self.conn.commit()
 
     def upsert_entry(self, entry):
@@ -484,6 +488,7 @@ class SyncState:
             "local_sha256": entry.get("local_sha256"),
             "last_synced_at": entry.get("last_synced_at"),
             "synced_path": entry.get("synced_path", entry["path"]),
+            "sent_sha256": entry.get("sent_sha256"),
         }
         with self.lock:
             self.conn.execute(
@@ -491,11 +496,11 @@ class SyncState:
                 INSERT INTO entries (
                     path, type, parent_path, remote_drivewsid, remote_docwsid, remote_etag,
                     remote_zone, remote_shareid, size, mtime, hydrated, dirty, tombstone, local_sha256,
-                    last_synced_at, synced_path
+                    last_synced_at, synced_path, sent_sha256
                 ) VALUES (
                     :path, :type, :parent_path, :remote_drivewsid, :remote_docwsid, :remote_etag,
                     :remote_zone, :remote_shareid, :size, :mtime, :hydrated, :dirty, :tombstone, :local_sha256,
-                    :last_synced_at, :synced_path
+                    :last_synced_at, :synced_path, :sent_sha256
                 )
                 ON CONFLICT(path) DO UPDATE SET
                     type = excluded.type,
@@ -512,7 +517,8 @@ class SyncState:
                     tombstone = excluded.tombstone,
                     local_sha256 = excluded.local_sha256,
                     last_synced_at = excluded.last_synced_at,
-                    synced_path = excluded.synced_path
+                    synced_path = excluded.synced_path,
+                    sent_sha256 = excluded.sent_sha256
                 """,
                 payload,
             )
@@ -682,7 +688,8 @@ class SyncState:
                     mtime = COALESCE(?, mtime),
                     local_sha256 = COALESCE(?, local_sha256),
                     last_synced_at = ?,
-                    synced_path = ?
+                    synced_path = ?,
+                    sent_sha256 = NULL
                 WHERE path = ?
                 """,
                 (
@@ -715,8 +722,14 @@ class SyncState:
                     **identity,
                     "last_synced_at": int(time.time()),
                     "synced_path": synced_path,
+                    "sent_sha256": None,
                 }
             )
+
+    def set_sent_checksum(self, path, checksum):
+        with self.lock:
+            self.conn.execute("UPDATE entries SET sent_sha256 = ? WHERE path = ?", (checksum, path))
+            self.conn.commit()
 
     def _follow(self, oldpath, newpath):
         for sent in self.sending:
@@ -957,6 +970,7 @@ class SyncState:
                         remote_zone = NULL,
                         remote_shareid = NULL,
                         synced_path = NULL,
+                        sent_sha256 = NULL,
                         dirty = 1,
                         tombstone = 0
                     WHERE path = ?
@@ -1023,7 +1037,7 @@ class SyncState:
                 or heir["remote_drivewsid"]
             ):
                 return False
-            identity = {key: entry[key] for key in self.REMOTE_IDENTITY}
+            identity = {key: entry[key] for key in (*self.REMOTE_IDENTITY, "sent_sha256")}
             self.remove_entry(entry["path"])
             self.upsert_entry({**heir, **identity, "dirty": True, "synced_path": heir["path"]})
             return True
@@ -2246,6 +2260,15 @@ class ICloudSyncEngine:
             return "being-synced"
         if self._is_busy(meta["path"], moving) or (moving and existing and self._is_busy(existing["path"], moving)):
             return "being-synced-or-written"
+        uploaded = existing or self.state.get_entry(meta["path"])
+        if (
+            uploaded
+            and uploaded["sent_sha256"]
+            and uploaded["dirty"]
+            and meta["path"] == (uploaded["synced_path"] or uploaded["path"])
+        ):
+            # An upload failed, or so it seemed. The next pass finds out whether this is from that.
+            return "maybe-uploaded-here"
         if crawl_started_at is None:
             return None
         # The request for this listing may have been sent long after the crawl
@@ -2386,6 +2409,11 @@ class ICloudSyncEngine:
             return
         if meta.get("listed_at"):
             self._note_listed(meta["remote_drivewsid"], meta["listed_at"])
+        if existing and existing["dirty"] and self._was_moved_there(existing, meta):
+            # By this computer, if iCloud's answer got lost.
+            self.state.note_remote_moved(existing["path"], existing["synced_path"], meta["path"])
+            self.state.set_remote_etag(meta["remote_drivewsid"], meta["remote_etag"])
+            existing = self.state.get_entry(existing["path"])
         if existing and existing["dirty"] and self._entry_conflicts(existing, meta):
             if is_placeholder(existing):
                 if existing["synced_path"] == meta["path"] or not self.state.is_in_place(
@@ -2437,12 +2465,15 @@ class ICloudSyncEngine:
         Returns whether that made a conflict copy. The caller holds state.lock.
         """
         path = occupant["path"]
+        is_new = self.state.get_entry_by_remote_id(meta["remote_drivewsid"]) is None
+        new_folder = is_new and self._is_directory_type(meta["type"]) and self._is_directory_type(occupant["type"])
+        if new_folder and not occupant["remote_drivewsid"]:
+            return False  # Created here too, maybe even the same one: it stands for both.
         if occupant["dirty"]:
             return self._resolve_conflict(occupant)
         if self._is_directory_type(occupant["type"]):
             moved = snapshot.get(occupant["remote_drivewsid"], meta)["path"] != path
-            is_new = self.state.get_entry_by_remote_id(meta["remote_drivewsid"]) is None
-            if is_new and not moved and self._is_directory_type(meta["type"]):
+            if new_folder and not moved:
                 return False  # Deleted and created again: the new folder takes over what is in it.
             # It gets another name until its own listing moves it on, or until
             # it is known to be deleted. What is new in it is kept like that.
@@ -3630,6 +3661,8 @@ class ICloudSyncEngine:
                 version = self._version_of(os.fstat(handle.fileno()))
                 checksum = sha256_handle(handle)
                 handle.seek(0)
+                with self.state.lock:
+                    self.state.set_sent_checksum(sent["path"], checksum)
                 upload_started = time.monotonic()
                 stream = NamedFileStream(handle, name)
                 if current is None:
@@ -3769,11 +3802,12 @@ class ICloudSyncEngine:
             return False
         meta = self._node_to_meta(current, entry["path"])
         version = self._file_version(entry["path"])
-        # This may download iCloud's version, so not while holding a lock.
+        # This may download iCloud's version, so not while holding a lock. It
+        # may also be what was uploaded before the file was saved again here.
         checksum = remote_checksum = None
-        if current.type == "file" and meta["size"] == version[1]:
+        if current.type == "file" and (entry["sent_sha256"] or meta["size"] == version[1]):
             checksum, remote_checksum = self.mirror.file_sha256(entry["path"]), self._remote_checksum(current)
-        uploaded = remote_checksum is not None and remote_checksum == checksum
+        uploaded = remote_checksum is not None and remote_checksum in (checksum, entry["sent_sha256"])
         with self.apply_lock, self.state.lock:
             latest = self.state.get_entry(entry["path"])
             if (
@@ -3788,7 +3822,7 @@ class ICloudSyncEngine:
             if uploaded:
                 # Most likely an upload of ours whose answer got lost.
                 synced_path = self._beside(place, current.name)
-                if self._file_version(entry["path"]) == version:
+                if remote_checksum == checksum and self._file_version(entry["path"]) == version:
                     self.state.mark_clean(entry["path"], meta, checksum, synced_path)
                 else:
                     self.state.note_sent(entry["path"], meta, synced_path)
@@ -3866,6 +3900,7 @@ class ICloudSyncEngine:
         target_path = self.state.remote_path(entry["path"])
         if not synced_path or synced_path == target_path:
             return
+        entry = self._settle_upload(entry)
         self._free_name(target_path, entry["remote_drivewsid"])
         old_parent, old_name = os.path.split(synced_path)
         new_parent, new_name = os.path.split(target_path)
@@ -3886,6 +3921,11 @@ class ICloudSyncEngine:
         # A moved file is uploaded again next, replacing the one on iCloud. If
         # that changed, leave it: the next check makes it a conflict and keeps both.
         insist = self._is_directory_type(entry["type"])
+
+        def same_contents(item):
+            # If it is refused because that was done before, and only the answer got lost.
+            return item.get("etag") and contents_version(item["etag"]) == contents_version(entry["remote_etag"])
+
         if old_parent != new_parent:
             local_parent = os.path.dirname(entry["path"])
             destination = self._remote_node_for_path(local_parent)
@@ -3895,6 +3935,7 @@ class ICloudSyncEngine:
                 node,
                 "move",
                 lambda: self.drive.move_nodes_to_node([node], destination),
+                is_done=lambda item: same_contents(item) and item.get("parentId") == destination.data["drivewsid"],
                 insist=insist,
             ):
                 self._note_new_etag(entry, node.data["etag"])
@@ -3908,10 +3949,42 @@ class ICloudSyncEngine:
             self._note_moved(entry["remote_drivewsid"], synced_path, moved_path)
             synced_path = moved_path
         if old_name != new_name:
-            if self._send_change(node, "rename", lambda: node.rename(new_name), insist=insist):
+            if self._send_change(
+                node,
+                "rename",
+                lambda: node.rename(new_name),
+                is_done=lambda item: same_contents(item) and DriveNode(self.drive, item).name == new_name,
+                insist=insist,
+            ):
                 self._note_new_etag(entry, node.data["etag"])
             self._note_moved(entry["remote_drivewsid"], synced_path, target_path)
         self._log_sync("move-complete", path=entry["synced_path"], target_path=entry["path"])
+
+    def _settle_upload(self, entry):
+        """Find out whether the last upload of *entry* worked, if that failed or only seemed to; return the entry.
+
+        If it did, the file's new etag is recorded: it isn't from another
+        device. With the old one, iCloud would refuse to move the file.
+        """
+        if not entry["sent_sha256"]:
+            return entry
+        data = self._refresh_node_by_id(entry["remote_drivewsid"], entry.get("remote_shareid")).data
+        node = self._node_from_entry(entry)
+        node.data.update(data)
+        worked = (
+            data.get("etag")
+            and not self._answer_says_gone(data)
+            and contents_version(data["etag"]) != contents_version(entry["remote_etag"])
+            and self._remote_checksum(node) == entry["sent_sha256"]
+        )
+        with self.state.lock:
+            current = self.state.get_entry_by_remote_id(entry["remote_drivewsid"])
+            if current:
+                self.state.set_sent_checksum(current["path"], None)
+            if worked:
+                self.state.set_remote_etag(entry["remote_drivewsid"], data["etag"])
+                entry = {**entry, "remote_etag": data["etag"]}
+        return {**entry, "sent_sha256": None}
 
     def _note_new_etag(self, entry, etag):
         """Record the *etag* that *entry* got when it was moved or renamed on iCloud.
@@ -3946,6 +4019,7 @@ class ICloudSyncEngine:
         if not self._path_allowed(new_path):
             raise RuntimeError("%s has to be renamed first, but that name is all that may be synced" % synced_path)
         self._log_sync("rename-aside", path=synced_path, target_path=new_path)
+        entry = self._settle_upload(entry)
         node = self._node_from_entry(entry)
         with self._syncing(new_path, entry["remote_drivewsid"]):
             if self._send_change(node, "rename", lambda: node.rename(os.path.basename(new_path)), insist=is_folder):
@@ -4057,6 +4131,20 @@ class ICloudSyncEngine:
             "size": size,
             "mtime": parse_remote_time(data.get("dateModified")),
         }
+
+    def _was_moved_there(self, entry, meta):
+        """Say whether iCloud has an item where it is to be moved, without any other change."""
+        if entry["tombstone"] or entry["synced_path"] in (None, meta["path"]):
+            return False
+        target = self.state.remote_path(entry["path"])
+        return (
+            # It is moved to another folder first, and then renamed.
+            meta["path"] in (target, self._beside(target, entry["synced_path"]))
+            and (
+                self._is_directory_type(entry["type"])
+                or contents_version(entry["remote_etag"]) == contents_version(meta["remote_etag"])
+            )
+        )
 
     def _entry_conflicts(self, entry, meta):
         return (

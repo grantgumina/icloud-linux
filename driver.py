@@ -389,6 +389,11 @@ class NamedFileStream:
 
 
 class SyncState:
+    # The size and mtime of a file that is downloaded are those it has in the
+    # mirror, so that the start can tell if it was changed without reading it.
+    # iCloud's can differ: its time is that of the upload, and the size of a
+    # package isn't that of its download. Of other files, they are iCloud's.
+
     # Queries for what is in a folder compare substr(path, 1, length) with the
     # folder's name. LIKE would treat "_" and "%" in names as wildcards, and
     # ignore case.
@@ -684,8 +689,6 @@ class SyncState:
                     remote_docwsid = COALESCE(?, remote_docwsid),
                     remote_etag = COALESCE(?, remote_etag),
                     remote_zone = COALESCE(?, remote_zone),
-                    size = COALESCE(?, size),
-                    mtime = COALESCE(?, mtime),
                     local_sha256 = COALESCE(?, local_sha256),
                     last_synced_at = ?,
                     synced_path = ?,
@@ -697,8 +700,6 @@ class SyncState:
                     remote_meta.get("remote_docwsid"),
                     remote_meta.get("remote_etag"),
                     remote_meta.get("remote_zone"),
-                    remote_meta.get("size"),
-                    remote_meta.get("mtime"),
                     local_sha256,
                     int(time.time()),
                     synced_path or self.remote_path(path),
@@ -1458,9 +1459,9 @@ class ICloudSyncEngine:
         # {drivewsid: when} the newest applied listing of an item was requested,
         # so that an older listing applied later can't undo it.
         self.listed_at = {}
-        # {drivewsid: (etag, size iCloud reports)} for files whose complete
-        # download has another size, as packages do.
-        self.odd_sizes = {}
+        # {drivewsid: contents version} of files whose complete download is
+        # empty, whatever size iCloud reports.
+        self.empty_downloads = {}
         self.retired_lock = threading.Lock()
         # Held while listings are applied, so a crawl and a folder refresh
         # never interleave. Taken before state.lock, and never held during a
@@ -1802,7 +1803,8 @@ class ICloudSyncEngine:
         expected_size = current["size"]
         if size != expected_size:
             self.logger.warning("Hydrated %s with %s bytes, remote reports %s", path, size, expected_size)
-            self.odd_sizes[current["remote_drivewsid"]] = (current["remote_etag"], expected_size)
+        if not size:
+            self.empty_downloads[current["remote_drivewsid"]] = contents_version(current["remote_etag"])
         self._log_sync("hydrate-complete", level=logging.INFO, path=path, source="remote", size=size)
 
     def revalidate_file(self, path):
@@ -2597,12 +2599,12 @@ class ICloudSyncEngine:
 
     def _remote_file_changed(self, entry, meta):
         """Return True if *meta* describes another version of a file than *entry*."""
-        if entry["remote_etag"] != meta["remote_etag"] or entry["mtime"] != meta["mtime"]:
+        if contents_version(entry["remote_etag"]) != contents_version(meta["remote_etag"]):
             return True
-        if entry["size"] == meta["size"]:
+        if entry["size"] or not meta["size"]:
             return False
-        # Downloading the same version again would give the same size again.
-        return self.odd_sizes.get(meta["remote_drivewsid"]) != (meta["remote_etag"], meta["size"])
+        # Older versions left empty files where there was something to download.
+        return self.empty_downloads.get(meta["remote_drivewsid"]) != contents_version(meta["remote_etag"])
 
     @staticmethod
     def _already_recorded(entry, meta):
@@ -2613,11 +2615,10 @@ class ICloudSyncEngine:
         """
         if entry is None or entry["dirty"] or entry["tombstone"] or entry["synced_path"] != meta["path"]:
             return False
-        # An unequal size was judged by _remote_file_changed() already.
-        ignored = {"listed_at", "size"}
-        if meta["type"] != "file":
-            # iCloud gives folders no modification time; meta has the current time.
-            ignored.add("mtime")
+        ignored = {"listed_at"}
+        if entry["hydrated"]:
+            # Those in the mirror are recorded. For folders, iCloud has neither.
+            ignored |= {"size", "mtime"}
         return all(entry.get(key) == value for key, value in meta.items() if key not in ignored)
 
     def _refresh_clean_entry(self, entry, meta):
@@ -2665,13 +2666,16 @@ class ICloudSyncEngine:
             if not hydrated:
                 self._schedule_download(newpath)
             return renamed
+        kept = entry if hydrated and not should_replace else meta
         self.state.upsert_entry(
             {
                 **meta,
+                "size": kept["size"],
+                "mtime": kept["mtime"],
                 "hydrated": hydrated,
                 "dirty": False,
                 "tombstone": False,
-                "local_sha256": entry.get("local_sha256") if hydrated and entry else None,
+                "local_sha256": kept.get("local_sha256"),
                 "last_synced_at": entry.get("last_synced_at") if entry else None,
                 "synced_path": newpath,
             }

@@ -520,12 +520,17 @@ class UpgradeTests(unittest.TestCase):
             SyncState(path).conn.close()
             conn = sqlite3.connect(path)
             conn.execute("ALTER TABLE entries DROP COLUMN sent_sha256")
-            conn.execute("INSERT INTO entries (path, type, parent_path, dirty) VALUES ('/a', 'file', '/', 1)")
+            conn.execute(
+                "INSERT INTO entries (path, type, parent_path, dirty, local_sha256) VALUES"
+                " ('/a', 'file', '/', 1, 'of what was changed here'), ('/b', 'file', '/', 0, 'of what iCloud has')"
+            )
             conn.commit()
             conn.close()
             for _ in range(2):
                 state = SyncState(path)
                 self.assertIsNone(state.get_entry("/a")["sent_sha256"])
+                self.assertIsNone(state.get_entry("/a")["local_sha256"])
+                self.assertEqual(state.get_entry("/b")["local_sha256"], "of what iCloud has")
                 state.upsert_entry(state.get_entry("/a"))
                 self.assertEqual([entry["path"] for entry in state.list_dirty_entries()], ["/a"])
                 state.conn.close()

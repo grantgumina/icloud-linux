@@ -281,7 +281,7 @@ class DeletedFolderWithChangesTests(OtherDeviceTestCase):
         for new in self.each_case():
             self.move_on_icloud("/A/x", "/A/x-final")
             self.change_on_icloud("/A/x-final")
-            self.assert_contents(b"/A/x", *new)
+            self.assert_contents(THEIRS, *new)
 
     def test_renamed_and_changed_here_too(self):
         for new in self.each_case():
@@ -367,6 +367,113 @@ class MovedFileTests(OtherDeviceTestCase):
         self.move_on_icloud("/a", "/B/C/a")
         self.delete_on_icloud("/B")
         self.assert_contents(b"/A/x", b"/b", b"mine")
+
+
+class BothChangedTests(OtherDeviceTestCase):
+    """A file changes here and on another device, and only two new versions need a conflict copy."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/a", "/b", "/D/")
+
+    def each_order(self):
+        """Yield a function that syncs: a check comes first, or the uploads."""
+        for first in (self.crawl, self.engine.sync_dirty_entries):
+            with self.subTest(first=first):
+                yield first
+                self.settle()
+                for path in self.local():
+                    if path != "/D" and self.mirror.exists(path):
+                        self.remove(path)
+                self.settle()
+                self.have("/a", "/b")
+
+    def assert_files(self, files):
+        self.settle()
+        self.assertEqual(self.cloud.tree(), {"/D": None, **files})
+
+    def test_renamed_or_touched_here_and_changed_there(self):
+        for sync in self.each_order():
+            self.rename("/a", "/D/c")
+            self.assertEqual(self.fs.utime("/b", (1, 1)), 0)
+            self.change_on_icloud("/a")
+            self.change_on_icloud("/b")
+            sync()
+            self.assert_files({"/D/c": THEIRS, "/b": THEIRS})
+
+    def test_touched_here_and_changed_and_moved_there(self):
+        for sync in self.each_order():
+            self.assertEqual(self.fs.utime("/a", (1, 1)), 0)
+            self.change_on_icloud("/a")
+            self.move_on_icloud("/a", "/D/a")
+            sync()
+            self.assert_files({"/D/a": THEIRS, "/b": b"/b"})
+
+    def test_changed_here_and_moved_there(self):
+        for sync in self.each_order():
+            self.write("/a", b"mine")
+            self.move_on_icloud("/a", "/D/a")
+            self.move_on_icloud("/b", "/a")
+            sync()
+            self.write(next(path for path, body in self.local().items() if body == b"mine"), b"again")
+            self.assert_files({"/D/a": b"again", "/a": b"/b"})
+
+    def test_moved_here_and_there(self):
+        for sync in self.each_order():
+            self.rename("/a", "/mine")
+            self.rename("/b", "/D/mine")
+            self.write("/D/mine", b"changed")
+            self.move_on_icloud("/a", "/D/theirs")
+            self.move_on_icloud("/b", "/theirs")
+            sync()
+            self.assert_contents(b"/a", b"changed")
+
+    def test_shared_on_icloud(self):
+        """That changes the etag too, but not the half of it for the contents."""
+        for sync in self.each_order():
+            for path in ("/a", "/b"):
+                self.cloud.items[self.cloud.find(path)]["structure"] += 1
+            self.write("/a", b"mine")
+            self.rename("/b", "/c")
+            sync()
+            self.assert_files({"/a": b"mine", "/c": b"/b"})
+
+    def test_new_contents_by_way_of_another_file(self):
+        """What is renamed over a file, or takes its place, or is restored, is another version of it."""
+        def rename_over():
+            self.write("/tmp", b"mine")
+            self.engine.sync_dirty_entries()
+            self.rename("/tmp", "/a")
+
+        def replace():
+            self.rename("/a", "/a~")
+            self.write("/a", b"mine")
+            self.remove("/a~")
+
+        def restore():
+            self.trash("/a")
+            self.mirror.write_atomic_bytes(self.TRASH + "/files/a", b"mine")
+            self.undo("/a")
+
+        def restore_changed():
+            self.write("/a", b"mine")
+            self.trash("/a")
+            self.undo("/a")
+
+        for change in (rename_over, replace, restore, restore_changed):
+            with self.subTest(change=change):
+                for sync in self.each_order():
+                    change()
+                    self.change_on_icloud("/a")
+                    sync()
+                    self.assert_contents(b"mine", THEIRS, b"/b")
+
+    def test_same_new_file_on_both(self):
+        for sync in self.each_order():
+            self.write("/new", b"the same")
+            self.cloud.add("/new", b"the same")
+            sync()
+            self.assert_files({"/a": b"/a", "/b": b"/b", "/new": b"the same"})
 
 
 if __name__ == "__main__":

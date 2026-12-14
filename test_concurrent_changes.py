@@ -282,7 +282,7 @@ class SavingDuringACheckTests(ConcurrencyTestCase):
 
         self.cloud.rename_items = change_first
         self.engine.sync_dirty_entries()
-        self.assert_contents(b"/a", THEIRS)
+        self.assert_contents(THEIRS)
 
     def test_saved_while_icloud_s_version_is_compared(self):
         self.write("/a", b"mine, and longer..")
@@ -654,10 +654,8 @@ class NameInUseTests(ConcurrencyTestCase):
             self.delete_on_icloud("/d")
             self.rename_on_icloud(a="b", b="c", c="d")
             check()
-            self.assert_contents(b"/a", b"/b", b"/c", b"mine")
-            self.assertEqual({path: self.cloud.tree()[path] for path in ("/b", "/c", "/d")}, {
-                "/b": b"/a", "/c": b"/b", "/d": b"/c",
-            })
+            self.settle()
+            self.assertEqual(self.cloud.tree(), {"/b": b"/a", "/c": b"mine", "/d": b"/c"})
 
     def test_swapped_files(self):
         for check in self.each_check():

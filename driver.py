@@ -1993,7 +1993,8 @@ class ICloudSyncEngine:
         Raises RemoteCrawlError if the root cannot be read or listed, and
         CrawlAborted if the engine stops during the crawl.
         """
-        crawl_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-crawl")
+        # Used for one folder at a time, but a listing that hangs keeps its worker.
+        crawl_executor = ThreadPoolExecutor(max_workers=32, thread_name_prefix="icloud-crawl")
         batch_executor = ThreadPoolExecutor(
             max_workers=self.CRAWL_PARALLEL_REQUESTS, thread_name_prefix="icloud-crawl-batch"
         )

@@ -289,6 +289,26 @@ class CrawlSafetyTests(EngineTestCase):
         self.assertEqual(sorted(snapshot), ["file-a", "folder-docs", "folder-slow"])
         self.assertIn("Timed out enumerating /Slow after 0.2s — skipping folder", self.messages(logs, "WARNING"))
 
+    def test_folders_after_one_that_hangs_are_listed(self):
+        self.engine.CRAWL_FOLDER_TIMEOUT_SECONDS = 0.2
+        hangs = [self.hanging_listing() for _ in range(2)]
+        folders = []
+        for number in range(6):
+            folders.append(remote_folder("d%d" % number, "d%d" % number, [remote_file("a", "a%d" % number)]))
+            if number < len(hangs):
+                folders[number].get_children.side_effect = hangs[number][0]
+        self.set_remote_root(*folders)
+
+        crawl = {}
+        try:
+            snapshot = self.engine._crawl_remote_snapshot(result=crawl)
+        finally:
+            for _hang, release in hangs:
+                release()
+
+        self.assertEqual((crawl["folders"], crawl["folders_failed"]), (7, 2))
+        self.assertEqual(sorted(set(snapshot)), ["a2", "a3", "a4", "a5", "d0", "d1", "d2", "d3", "d4", "d5"])
+
     def test_root_listing_that_hangs_raises_remote_crawl_error(self):
         self.engine.CRAWL_FOLDER_TIMEOUT_SECONDS = 0.2
         hang, release = self.hanging_listing()

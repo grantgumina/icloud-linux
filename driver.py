@@ -4236,7 +4236,11 @@ class ICloudSyncEngine:
             for start in range(0, len(nodes), self.FOLDERS_PER_REQUEST):
                 answers.update(ask(nodes[start:start + self.FOLDERS_PER_REQUEST]))
             above = {data.get("parentId") for data in answers.values()} - {None, ROOT_DRIVEWSID, TRASH_PARENT_ID}
-            nodes = [DriveNode(self.drive, {"drivewsid": remote_id}) for remote_id in above - asked]
+            known = {remote_id: self.state.get_entry_by_remote_id(remote_id) for remote_id in above - asked}
+            nodes = [
+                self._node_from_entry(folder) if folder else DriveNode(self.drive, {"drivewsid": remote_id})
+                for remote_id, folder in known.items()
+            ]
 
         def top(remote_id):
             seen = set()
@@ -4259,11 +4263,7 @@ class ICloudSyncEngine:
         _request_folders() sends fails for all if one of them is a file.
         """
         drive = self.drive
-        items = [
-            {key: node.data[key] for key in ("drivewsid", "shareID") if node.data.get(key)} for node in nodes
-        ]
-        if not items:
-            return {}
+        items = [{key: node.data[key] for key in ("drivewsid", "shareID") if node.data.get(key)} for node in nodes]
         response = drive.session.post(
             drive.service_root + "/retrieveItemDetails",
             params=drive.params,
@@ -4276,6 +4276,39 @@ class ICloudSyncEngine:
             if item.get("drivewsid") in answers:
                 answers[item["drivewsid"]] = {"type": item["drivewsid"].split("::")[0], **item}
         return answers
+
+    def _ask_folders(self, nodes):
+        """Like _ask(), for folders only, with the request that also lists what is in them."""
+        found = {}
+        for remote_id, data in self._request_folders(nodes).items():
+            if data.get("status") == "ID_INVALID":
+                data = {"parentId": TRASH_PARENT_ID}
+            elif not isinstance(data.get("items"), list):
+                raise RuntimeError("iCloud doesn't list a folder (%s)" % data.get("status"))
+            found[remote_id] = {key: value for key, value in data.items() if key not in ("items", "status")}
+        return found
+
+    def _find_listed(self, entry):
+        """Return iCloud's data of *entry*, which _ask() got none of, from a listing: {} if that has none either.
+
+        Only then it was deleted. Whether iCloud gives details of all that it
+        lists isn't known, for example of what somebody else shares.
+        """
+        remote_id = entry["remote_drivewsid"]
+        if self._is_directory_type(entry["type"]):
+            return self._ask_folders([self._node_from_entry(entry)]).get(remote_id, {})
+        place, folder = os.path.dirname(entry["synced_path"] or entry["path"]), {"remote_drivewsid": ROOT_DRIVEWSID}
+        if place != "/":
+            folder = self.state.get_entry_by_synced_path(place)
+            if folder is None:
+                return {}
+        node = DriveNode(self.drive, {"drivewsid": folder["remote_drivewsid"], "shareID": folder.get("remote_shareid")})
+        data = self._request_folders([node]).get(folder["remote_drivewsid"], {})
+        if data.get("status") == "ID_INVALID":
+            return {}
+        if not isinstance(data.get("items"), list):
+            raise RuntimeError("iCloud doesn't list its folder (%s)" % data.get("status"))
+        return next((item for item in data["items"] if item.get("drivewsid") == remote_id), {})
 
     def _current_item(self, entry):
         """Return what iCloud has for *entry* now, as a DriveNode, or None if that was deleted.
@@ -4303,13 +4336,26 @@ class ICloudSyncEngine:
                     for node in nodes:
                         self.unanswered.pop(node.data["drivewsid"], None)
                     return answers
-            return self._ask(others)  # One without an answer makes the request for all fail.
+            try:
+                return self._ask(others)
+            except Exception as exc:
+                if classify_icloud_error(exc) != "server":
+                    raise
+                # One without an answer makes the request for all fail.
+                if len(others) > 1:
+                    answers = {}
+                    for node in others:
+                        answers.update(ask([node]))
+                    return answers
+                if others[0].data["drivewsid"] != remote_id:
+                    self._note_unanswered(others[0].data["drivewsid"], exc)
+                return {}
 
         answers, in_trash, _unsure = self._look_up(nodes, ask)
-        item = answers[remote_id]
+        item = answers.get(remote_id) or self._find_listed(entry)
         if not item or item.get("parentId") == TRASH_PARENT_ID:
             return None
-        if remote_id in in_trash:
+        if remote_id in in_trash or item.get("parentId") in in_trash:
             raise KeyError("its folder was deleted on iCloud")
         return DriveNode(self.drive, {**self._node_from_entry(entry).data, **item})
 

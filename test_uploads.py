@@ -214,6 +214,81 @@ class CheckedJustBeforeItIsReplacedTests(UploadTestCase):
         self.assertEqual(self.cloud.log, [("update", "/A/a")])
 
 
+class NoDetailsTests(UploadTestCase):
+    """iCloud may not give details of everything it lists: that doesn't mean it was deleted."""
+
+    def setUp(self):
+        super().setUp()
+        self.have("/D/", "/D/a", "/D/sub/", "/D/sub/b", "/E/", "/top")
+        self.expected = self.cloud.tree()
+
+    def each_way(self, *paths):
+        """Have iCloud leave *paths* out of its answers, and then answer 500 to all requests with one of them."""
+        details, ids = type(self.cloud).details, set()
+
+        def leave_out(remote_ids):
+            known = [remote_id for remote_id in remote_ids if remote_id not in ids]
+            return details(self.cloud, known) if known else {"items": []}
+
+        def fail(remote_ids):
+            if ids & set(remote_ids):
+                raise PyiCloudAPIResponseException("Authentication required for Account.", 500)
+            return details(self.cloud, remote_ids)
+
+        for way in (leave_out, fail):
+            with self.subTest(way=way.__name__):
+                ids.clear()
+                ids.update(self.cloud.find(path) for path in paths)
+                self.cloud.details = way
+                yield way.__name__.encode()
+
+    def test_saved(self):
+        for body in self.each_way("/D", "/D/a", "/top"):
+            self.cloud.log.clear()
+            for path in ("/D/a", "/D/new", "/top"):
+                self.write(path, body)
+                self.expected[path] = body
+            self.assert_everywhere(self.expected)
+            self.engine.logger.error.assert_not_called()
+            self.assertNotIn(("upload", "/D/a"), self.cloud.log)
+
+    def test_renamed(self):
+        for body in self.each_way("/D/a", "/E"):
+            self.cloud.log.clear()
+            new = "/" + body.decode()
+            self.rename("/D/a", new)
+            self.rename("/E", "/D/E")
+            kept = {path: self.expected[path] for path in self.expected if path not in ("/D/a", "/E")}
+            self.assert_everywhere({**kept, new: b"/D/a", "/D/E": None})
+            self.rename(new, "/D/a")
+            self.rename("/D/E", "/E")
+            self.assert_everywhere(self.expected)
+            self.assertNotIn("upload", [what for what, _path in self.cloud.log])
+
+    def test_deleted_on_icloud(self):
+        for body in self.each_way("/D/a", "/E"):
+            for path in ("/D/a", "/E/new", "/top"):
+                self.write(path, body)
+                self.expected[path] = body
+            for path in ("/D/a", "/E"):
+                self.delete_on_icloud(path)
+            del self.cloud.items[self.cloud.find("/top")]  # For good.
+            self.assert_everywhere(self.expected)
+
+    def test_folder_of_an_app(self):
+        self.cloud.items[self.cloud.find("/E")]["type"] = "APP_LIBRARY"
+        self.crawl()
+        for body in (b"one", b"two"):
+            for path in ("/E/new", "/D/a"):
+                self.write(path, body)
+                self.expected[path] = body
+            self.assert_everywhere(self.expected)
+        self.write("/E/new", b"three")
+        self.write("/E/newer", b"newer")
+        self.delete_on_icloud("/E")
+        self.assert_everywhere({**self.expected, "/E/new": b"three", "/E/newer": b"newer"})
+
+
 class RequestsTests(UploadTestCase):
     """What is sent to iCloud, and how often."""
 

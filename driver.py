@@ -2686,6 +2686,7 @@ class ICloudSyncEngine:
                     not uploaded["remote_drivewsid"]
                     and uploaded["type"] == meta["type"] == "file"
                     and uploaded["size"] == meta["size"]
+                    and self.state.get_entry_by_remote_id(meta["remote_drivewsid"]) is None
                 )
             )
         ):

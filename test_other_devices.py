@@ -308,6 +308,14 @@ class DeletedFileTests(OtherDeviceTestCase):
         self.remove("/a")
         self.assert_contents()
 
+    def test_changed_and_renamed_to_the_name_of_a_new_file_of_the_same_size(self):
+        mine = b"m" * len(THEIRS)
+        self.remove("/a")
+        self.write("/new", mine)
+        self.change_on_icloud("/a", THEIRS)
+        self.move_on_icloud("/a", "/new")
+        self.assert_contents(mine, THEIRS)
+
     def test_uploaded_before(self):
         """The upload worked, but the answer got lost."""
         for theirs in ([], [THEIRS]):

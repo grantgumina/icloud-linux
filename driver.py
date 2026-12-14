@@ -2188,15 +2188,20 @@ class ICloudSyncEngine:
             )
             request_started = time.monotonic()
             node = self._node_from_entry(entry)
-            with closing(node.open(stream=True)) as response:
-                # pyicloud reads the body itself for application/json responses
-                # (to look for Apple error payloads), which drains response.raw.
-                # iter_content() replays already-read content and decodes gzip.
-                tmp_path = self.mirror.write_temporary(response.iter_content(IO_CHUNK_SIZE))
+            if not entry["size"]:
+                # iCloud refuses to send nothing, and pyicloud asks for what iCloud only says of folders then.
+                tmp_path = self.mirror.write_temporary([])
+            else:
+                with closing(node.open(stream=True)) as response:
+                    # pyicloud reads the body itself for application/json responses
+                    # (to look for Apple error payloads), which drains response.raw.
+                    # iter_content() replays already-read content and decodes gzip.
+                    tmp_path = self.mirror.write_temporary(response.iter_content(IO_CHUNK_SIZE))
         try:
             size = os.path.getsize(tmp_path)
             checksum = sha256_file(tmp_path)
-            self._note_api_ok(request_started, self.downloads_pause)
+            if entry["size"]:
+                self._note_api_ok(request_started, self.downloads_pause)
             with self.state.lock:
                 current = self.state.get_entry(path)
                 if not current or current["remote_drivewsid"] != entry["remote_drivewsid"]:

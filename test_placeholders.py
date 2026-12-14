@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 import test_moves_and_deletes
 from driver import TRASH_PARENT_ID, LocalMirror, SyncState
+from pyicloud.exceptions import PyiCloudAPIResponseException
 
 
 class PlaceholderTestCase(test_moves_and_deletes.CloudTestCase):
@@ -43,6 +44,19 @@ class ReadingTests(PlaceholderTestCase):
         self.assertEqual(self.fs.read("/c", 100, 0), b"/a")
         self.assertEqual(self.read("/b"), b"/b")
         self.assert_everywhere({"/b": b"/b", "/c": b"/a"})
+
+    def test_emptied_on_icloud(self):
+        """iCloud doesn't send the contents of an empty file, and pyicloud asks for something else that it refuses."""
+        self.have("/a")
+        self.change_on_icloud("/a", b"")
+        self.engine.revalidate_on_open = True
+        self.engine.revalidate_ttl_seconds = 0
+        self.assertEqual(self.read("/a"), b"")
+        self.engine._note_api_error(PyiCloudAPIResponseException("expired", 421), "test")
+        self.state.upsert_entry({**self.state.get_entry("/a"), "hydrated": False})
+        self.engine.ensure_local_file("/a")
+        self.assertIsNotNone(self.engine.auth_expired_since)  # Nothing was asked, so that proves nothing.
+        self.assertEqual(self.state.get_entry("/a")["size"], 0)
 
     def test_open_fails_if_a_renamed_file_cannot_be_downloaded(self):
         self.have_placeholders("/a")

@@ -2875,7 +2875,7 @@ class ICloudSyncEngine:
             except Exception:
                 self.state.remove_entry(local_path)
                 raise
-        if not hydrated:
+        if not hydrated and self.warmup_mode == "background":
             self._schedule_download(local_path)
 
     def _remote_file_changed(self, entry, meta):
@@ -2943,8 +2943,10 @@ class ICloudSyncEngine:
                 size=meta.get("size"),
             )
             hydrated = meta["size"] == 0
-        elif self._already_recorded(entry, meta):
-            if not hydrated:
+        # With warmup_mode: lazy, a file is only downloaded when it is first opened.
+        wanted = self.warmup_mode == "background" or bool(entry and entry["hydrated"])
+        if not should_replace and self._already_recorded(entry, meta):
+            if not hydrated and wanted:
                 self._schedule_download(newpath)
             return renamed
         kept = entry if hydrated and not should_replace else meta
@@ -2964,7 +2966,7 @@ class ICloudSyncEngine:
         if should_replace:
             # After that is recorded, or a crash in between would leave zeros that count as contents.
             self.mirror.materialize_placeholder(newpath, meta["size"], meta["mtime"])
-        if not hydrated:
+        if not hydrated and wanted:
             self._schedule_download(newpath)
         return renamed or should_replace
 

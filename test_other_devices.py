@@ -125,5 +125,23 @@ class WrongClockTests(OtherDeviceTestCase):
         self.assertEqual(self.local(), {"/A": None, "/A/b": b"/b", "/a": THEIRS, "/c": THEIRS})
 
 
+class LazyWarmupTests(OtherDeviceTestCase):
+    """With warmup_mode: lazy, a check doesn't have files downloaded that were never opened."""
+
+    def test_downloads_of_a_check(self):
+        self.engine.warmup_mode = "lazy"
+        self.have_placeholders("/opened", "/never", "/changed")
+        self.check()
+        self.engine._schedule_download.assert_not_called()
+        self.assertEqual(self.read("/opened"), b"/opened")
+        self.change_on_icloud("/opened")
+        self.change_on_icloud("/changed")
+        self.move_on_icloud("/never", "/moved")
+        self.check()
+        self.check()
+        self.assertEqual([call.args for call in self.engine._schedule_download.call_args_list], [("/opened",)])
+        self.assertEqual(self.read("/changed"), THEIRS)
+
+
 if __name__ == "__main__":
     unittest.main()

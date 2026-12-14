@@ -221,6 +221,9 @@ class ICloudAdapter(HTTPAdapter):
     # How often a request is sent again if iCloud asks for that, and the longest wait before it.
     RETRIES = 2
     RETRY_SECONDS = 5
+    # But not these: if iCloud did what it was asked for nonetheless, a repeated
+    # one might add a number to a name. See ICloudSyncEngine._send_once().
+    NOT_REPEATED = ("/renameItems", "/update/documents")
 
     def __init__(self):
         super().__init__()
@@ -233,7 +236,8 @@ class ICloudAdapter(HTTPAdapter):
             raise ConnectTimeout(f"Could not connect to {server} a moment ago", request=request)
         is_upload = request.headers.get("Content-Type", "").startswith("multipart/form-data")
         timeout = timeout or (self.UPLOAD_TIMEOUT if is_upload else self.TIMEOUT)
-        for retries_left in reversed(range(self.RETRIES + 1)):
+        retries = 0 if urlsplit(request.url).path.endswith(self.NOT_REPEATED) else self.RETRIES
+        for retries_left in reversed(range(retries + 1)):
             sent = request
             if is_upload and isinstance(request.body, bytes):
                 # Bytes are sent in one piece, so a large file would have to be
@@ -1540,6 +1544,8 @@ class ICloudSyncEngine:
     # limit. It is sent at once when something about it changes.
     UPLOAD_RETRY_SECONDS = 60
     UPLOAD_RETRY_LIMIT_SECONDS = 3600
+    # How long to wait before one that got a 503 is repeated at once (see _send_once()).
+    REPEAT_SECONDS = 1
     # iCloud lists several folders per request. The crawl sends this many
     # requests at once, each for this many folders.
     CRAWL_PARALLEL_REQUESTS = 4
@@ -4646,8 +4652,23 @@ class ICloudSyncEngine:
         except Exception:
             return True
 
-    def _send_change(self, entry, node, what, send):
-        """Delete, move or rename *node* with *send*, and put iCloud's answer into it; raise if iCloud refuses.
+    def _send_once(self, send, is_done):
+        """Send what may do harm if iCloud does it twice; return the answer, or None if *is_done* says so after a 503.
+
+        That is how iCloud asks for a request to be sent again. Whether it can
+        have done something nonetheless isn't known.
+        """
+        try:
+            return send()
+        except Exception as exc:
+            if _error_status_code(exc) != 503 or self.stop_event.wait(self.REPEAT_SECONDS):
+                raise
+        return None if is_done() else send()
+
+    def _send_change(self, entry, node, what, target=None):
+        """Delete *node*, move it to the folder *target* or give it the name *target*, unless that is done already.
+
+        Puts iCloud's answer into *node*, and raises if iCloud refuses.
 
         iCloud answers 200 even then, with the reason in the item's status. It
         is ETAG_CONFLICT when the item changed since it was last listed, which
@@ -4657,9 +4678,30 @@ class ICloudSyncEngine:
         that, so whoever sends one has to look at what the answer says.
         """
         needed = ("etag", "parentId", "name") + (() if self._is_directory_type(entry["type"]) else ("dateModified",))
+
+        def is_done():
+            if what == "move":
+                return node.data.get("parentId") == target.data["drivewsid"]
+            return what == "rename" and node.name == target
+
+        def is_renamed():
+            found = {"name": node.name, **self._ask([node])[entry["remote_drivewsid"]]}
+            node.data.pop("extension", None)
+            node.data.update(found)
+            return is_done()
+
         for _attempt in range(3):
+            if is_done():
+                return
             started = time.monotonic()
-            answer = send()
+            if what == "delete":
+                answer = node.move_to_trash()
+            elif what == "move":
+                answer = self.drive.move_nodes_to_node([node], target)
+            else:
+                answer = self._send_once(lambda: node.rename(target), is_renamed)
+                if answer is None:
+                    return
             items = answer.get("items") if isinstance(answer, dict) else None
             item = items[0] if items else {}
             status = item.get("status") or "OK"
@@ -4734,7 +4776,7 @@ class ICloudSyncEngine:
                     # Move to iCloud Drive's "Recently Deleted" (recoverable for
                     # ~30 days, like deleting on a Mac or iCloud.com) rather than
                     # deleting permanently.
-                    self._send_change(entry, node, "delete", node.move_to_trash)
+                    self._send_change(entry, node, "delete")
             except Exception as exc:
                 self._note_not_sent(entry, "Failed moving remote path %s to iCloud trash: %s", exc, "delete")
                 # A delete is simply tried again, but one undone meanwhile
@@ -5118,34 +5160,39 @@ class ICloudSyncEngine:
         if sent.get("receipt"):  # absent for empty files
             data["receipt"] = sent["receipt"]
         now = int(time.time())
-        response = drive.session.post(
-            drive._document_root + f"/ws/{zone}/update/documents",
-            params={**drive.params, **drive._get_token_from_cookie()},
-            headers={"Content-Type": "text/plain"},
-            json={
-                "command": "modify_file" if remote_id else "add_file",
-                "document_id": document_id,
-                "data": data,
-                "path": {"starting_document_id": folder.data["docwsid"], "path": name},
-                "allow_conflict": True,
-                "create_short_guid": True,
-                "file_flags": {"is_writable": True, "is_executable": False, "is_hidden": False},
-                "mtime": now * 1000,
-                "btime": now * 1000,
-            },
-        )
-        drive._raise_if_error(response)
-        answer = response.json()
+        node = DriveNode(drive, {
+            "drivewsid": remote_id or f"FILE::{zone}::{document_id}",
+            "docwsid": document_id, "zone": zone, "shareID": entry["remote_shareid"], "type": "FILE",
+        })
+
+        def commit():
+            response = drive.session.post(
+                drive._document_root + f"/ws/{zone}/update/documents",
+                params={**drive.params, **drive._get_token_from_cookie()},
+                headers={"Content-Type": "text/plain"},
+                json={
+                    "command": "modify_file" if remote_id else "add_file",
+                    "document_id": document_id,
+                    "data": data,
+                    "path": {"starting_document_id": folder.data["docwsid"], "path": name},
+                    "allow_conflict": True,
+                    "create_short_guid": True,
+                    "file_flags": {"is_writable": True, "is_executable": False, "is_hidden": False},
+                    "mtime": now * 1000,
+                    "btime": now * 1000,
+                },
+            )
+            drive._raise_if_error(response)
+            return response.json()
+
+        # The same contents can be sent twice, but maybe not a new file.
+        answer = self._send_once(commit, lambda: not remote_id and self._ask([node])[node.data["drivewsid"]]) or {}
         results = answer.get("results") or []
         for part in [answer, *results]:
             status = part.get("status") or {}
             if status.get("status_code"):
                 raise RuntimeError("iCloud refused its contents (%s)" % (status.get("error_message") or status))
         document = results[0].get("document") if results else None
-        node = DriveNode(drive, {
-            "drivewsid": remote_id or f"FILE::{zone}::{document_id}",
-            "docwsid": document_id, "zone": zone, "shareID": entry["remote_shareid"], "type": "FILE",
-        })
         # In shared folders, ids are different.
         is_known = remote_id or folder.data["drivewsid"].startswith("FOLDER::")
         if is_known and document and document.get("etag") and document.get("name"):
@@ -5200,17 +5247,15 @@ class ICloudSyncEngine:
             destination = self._remote_node_for_path(local_parent)
             if destination is None:
                 raise RuntimeError(f"Remote parent not available for {local_parent}")
+            self._send_change(entry, node, "move", destination)
             if node.data.get("parentId") != destination.data["drivewsid"]:
-                self._send_change(entry, node, "move", lambda: self.drive.move_nodes_to_node([node], destination))
-                if node.data.get("parentId") != destination.data["drivewsid"]:
-                    # It says OK, but does nothing. The next check undoes the move here (see _undo_opposite_move()).
-                    self.request_remote_refresh()
-                    raise RuntimeError("iCloud left it where it was, as it has the new folder inside this one")
+                # It says OK, but does nothing. The next check undoes the move here (see _undo_opposite_move()).
+                self.request_remote_refresh()
+                raise RuntimeError("iCloud left it where it was, as it has the new folder inside this one")
             # Noted at once: if what follows fails, only that is left to do.
             entry = self._note_moved(entry, node, new_parent)
         if old_name != new_name:
-            if node.name != new_name:
-                self._send_change(entry, node, "rename", lambda: node.rename(new_name))
+            self._send_change(entry, node, "rename", new_name)
             self._note_moved(entry, node, new_parent)
         self._log_sync("move-complete", path=synced_path, target_path=entry["path"])
         return True
@@ -5242,7 +5287,7 @@ class ICloudSyncEngine:
         self._log_sync("rename-aside", path=synced_path, target_path=new_path)
         node = self._node_from_entry(entry)
         with self._syncing(new_path, entry["remote_drivewsid"]):
-            self._send_change(entry, node, "rename", lambda: node.rename(os.path.basename(new_path)))
+            self._send_change(entry, node, "rename", os.path.basename(new_path))
             self._note_moved(entry, node, os.path.dirname(new_path))
 
     def _note_moved(self, entry, node, folder):

@@ -276,6 +276,7 @@ class CloudTestCase(test_driver.DesktopTestCase):
         super().setUp()
         self.cloud = self.api.drive = FakeICloud()
         self.engine.UPLOAD_RETRY_SECONDS = 0  # The time passes between two passes.
+        self.engine.REPEAT_SECONDS = 0
 
     def have(self, *paths):
         """Put items on iCloud and sync them. Folders end with "/"; a file has its path as contents."""

@@ -596,6 +596,45 @@ class SentMoveTests(UploadTestCase):
         self.act_before("rename_items", lambda: self.change_on_icloud("/f.txt"))
         self.assert_contents(b"mine", THEIRS, b"/proj/a.txt")
 
+    def test_moved_to_the_same_folder_by_another_device(self):
+        self.rename("/f.txt", "/dest/f.txt")
+        self.act_before("move_nodes_to_node", lambda: self.cloud.change("/f.txt", parent=self.cloud.find("/dest")))
+        self.engine.sync_dirty_entries()
+        self.assertEqual(self.state.list_dirty_entries(), [])
+        self.assertEqual(self.cloud.log, [])
+        self.settle()
+
+    def test_sent_again_after_a_503(self):
+        """Whether iCloud did it nonetheless isn't known. It might number names if it got some requests twice."""
+        def hiccup_once(name, done):
+            send = getattr(self.cloud, name)
+
+            def wrapped(*args):
+                setattr(self.cloud, name, send)
+                if done:
+                    send(*args)
+                raise PyiCloudAPIResponseException("RETRY", 503)
+
+            setattr(self.cloud, name, wrapped)
+
+        for done in (False, True):
+            for action, name in (
+                (lambda: self.rename("/f.txt", "/g.txt"), "rename_items"),
+                (lambda: self.write("/new.txt", b"new"), "commit"),
+                (lambda: self.write("/g.txt", b"changed"), "commit"),
+            ):
+                with self.subTest(done=done, name=name):
+                    action()
+                    hiccup_once(name, done)
+                    self.engine.sync_dirty_entries()
+                    self.assertFalse(self.engine.requests_pause.is_on())
+                    self.assertEqual(self.state.list_dirty_entries(), [])
+                    self.settle()
+            self.assertIn("/new.txt", self.cloud.tree())
+            self.remove("/new.txt")
+            self.rename("/g.txt", "/f.txt")
+            self.settle()
+
     def test_deleted_on_icloud(self):
         self.engine.request_remote_refresh = Mock()
         self.rename("/f.txt", "/g.txt")
